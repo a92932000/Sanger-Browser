@@ -104,6 +104,15 @@ export interface SiteFilter {
   list: string;
 }
 
+export interface VariantFilterState {
+  draftMin: string;
+  draftMax: string;
+  draftList: string;
+  min: number | null;
+  max: number | null;
+  list: number[];
+}
+
 export interface DisplaySettings {
   center: number;
   span: number;
@@ -136,6 +145,8 @@ export interface DisplaySettings {
   mxType: 'maf' | 'bases';
   mafCols: 'variants' | 'window';
   diffOnly: boolean;
+  spFilter: VariantFilterState;
+  hmFilter: VariantFilterState;
   hmPx: number;
   cellPt: number;
   hmLabelPt: number;

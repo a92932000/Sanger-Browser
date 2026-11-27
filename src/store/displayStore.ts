@@ -1,3 +1,21 @@
+export interface VariantFilterState {
+  draftMin: string;
+  draftMax: string;
+  draftList: string;
+  min: number | null;
+  max: number | null;
+  list: number[];
+}
+
+const DEFAULT_FILTER: VariantFilterState = {
+  draftMin: '',
+  draftMax: '',
+  draftList: '',
+  min: null,
+  max: null,
+  list: [],
+};
+
 import { create } from 'zustand';
 import { DisplaySettings } from '../types/sanger';
 
@@ -56,6 +74,8 @@ export const useDisplayStore = create<DisplayState>((set) => ({
   mxType: 'maf',
   mafCols: 'variants',
   diffOnly: false,
+  spFilter: { ...DEFAULT_FILTER },
+  hmFilter: { ...DEFAULT_FILTER },
   hmPx: 28,
   cellPt: 10,
   hmLabelPt: 10,

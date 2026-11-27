@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
-import { AlignedRead, BASE_COL, VAR_COL, VariantType } from '../types/sanger';
+import { BASE_COL, VAR_COL, VariantType } from '../types/sanger';
+import { getReadWarp, getTraceWindow } from '../utils/traceWarp';
 import { VectorDrawContext } from '../utils/vectorCanvas';
 import {
   ExportConfig,
@@ -34,43 +35,6 @@ function hexToRgba(hex: string, alpha: number): string {
   const g = parseInt(h.slice(2, 4), 16);
   const b = parseInt(h.slice(4, 6), 16);
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-function traceIndexToCoord(rd: AlignedRead, t: number): number {
-  const n = rd.peakPos.length;
-  if (n === 0) return t;
-  if (t <= rd.peakPos[0]) {
-    const step = n > 1 ? Math.max(1, rd.peakPos[1] - rd.peakPos[0]) : 10;
-    return rd.coord[0] - (rd.peakPos[0] - t) / step;
-  }
-  if (t >= rd.peakPos[n - 1]) {
-    const step = n > 1 ? Math.max(1, rd.peakPos[n - 1] - rd.peakPos[n - 2]) : 10;
-    return rd.coord[n - 1] + (t - rd.peakPos[n - 1]) / step;
-  }
-  let lo = 0;
-  let hi = n - 1;
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1;
-    if (rd.peakPos[mid] <= t) lo = mid;
-    else hi = mid;
-  }
-  const span = Math.max(1e-6, rd.peakPos[hi] - rd.peakPos[lo]);
-  const frac = (t - rd.peakPos[lo]) / span;
-  return rd.coord[lo] + frac * (rd.coord[hi] - rd.coord[lo]);
-}
-
-function coordToTraceRange(rd: AlignedRead, cLo: number, cHi: number): [number, number] {
-  const n = rd.peakPos.length;
-  const nt = rd.trace.A.length;
-  if (n === 0 || nt === 0) return [0, -1];
-  let idxLo = 0;
-  while (idxLo < n - 1 && rd.coord[idxLo] < cLo) idxLo++;
-  let idxHi = idxLo;
-  while (idxHi < n - 1 && rd.coord[idxHi] <= cHi) idxHi++;
-
-  const tStart = Math.max(0, Math.floor(rd.peakPos[Math.max(0, idxLo - 1)]));
-  const tEnd = Math.min(nt - 1, Math.ceil(rd.peakPos[Math.min(n - 1, idxHi + 1)]));
-  return [tStart, tEnd];
 }
 
 export const ChromatogramCanvas: React.FC = () => {
@@ -162,7 +126,7 @@ export const ChromatogramCanvas: React.FC = () => {
     const plotW = Math.max(260, targetTotalW - labelW - 14);
     const rowH = customRowH || effTrackPx;
     const foundLaneH = hasFoundLane ? 24 : 0;
-    const hdrH = 82 + foundLaneH;
+    const hdrH = 88 + foundLaneH;
     const width = labelW + plotW + 14;
     const height = hdrH + active.length * rowH + 10;
 
@@ -216,13 +180,25 @@ export const ChromatogramCanvas: React.FC = () => {
     const posToX = (p: number) => labelW + ((p - (lo - 0.5)) / nBases) * plotW;
     const baseW = plotW / nBases;
 
+    // 1. 變異位點垂直高亮色塊 + INDEL 上方文字標註 (如 del 5bp?, ins 5bp?)
     if (showVar) {
       variantResult.sites.forEach((site) => {
         if (site.pos >= lo - 0.5 && site.pos <= hi + 0.5) {
           const vx = posToX(site.pos - 0.5);
           const vType: VariantType = site.type || 'SNP';
           ctx.fillStyle = VAR_COL[vType];
-          ctx.fillRect(vx, 52, baseW, height - 56);
+          ctx.fillRect(vx, 58, baseW, height - 62);
+
+          if (vType === 'DEL' || vType === 'INS') {
+            const tagText = String(site.alt || '').trim();
+            if (tagText) {
+              ctx.fillStyle = VAR_DARK[vType];
+              ctx.font = `italic bold ${Math.max(9, labelPx - 2)}px sans-serif`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'bottom';
+              ctx.fillText(tagText, posToX(site.pos), 56);
+            }
+          }
         }
       });
 
@@ -247,11 +223,12 @@ export const ChromatogramCanvas: React.FC = () => {
       }
     }
 
+    // 2. 座標軸刻度
     ctx.fillStyle = '#555555';
     ctx.font = `${Math.max(9, labelPx - 1)}px sans-serif`;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.fillText(topCoordLabel, labelW - 12, 34);
+    ctx.fillText(topCoordLabel, labelW - 12, 32);
 
     const step = span <= 25 ? 5 : span <= 60 ? 5 : span <= 120 ? 10 : 20;
     const firstTick = Math.ceil(lo / step) * step;
@@ -259,20 +236,21 @@ export const ChromatogramCanvas: React.FC = () => {
       const tx = posToX(p);
       ctx.fillStyle = '#333333';
       ctx.textAlign = 'center';
-      ctx.fillText(String(p), tx, 33);
+      ctx.fillText(String(p), tx, 31);
       ctx.beginPath();
-      ctx.moveTo(tx, 42);
-      ctx.lineTo(tx, 49);
+      ctx.moveTo(tx, 40);
+      ctx.lineTo(tx, 47);
       ctx.strokeStyle = '#666666';
       ctx.lineWidth = 1;
       ctx.stroke();
     }
 
+    // 3. Reference / Consensus 列
     ctx.fillStyle = '#555555';
     ctx.font = `${Math.max(9, labelPx - 1)}px sans-serif`;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.fillText(seqRowLabel, labelW - 12, 66);
+    ctx.fillText(seqRowLabel, labelW - 12, 72);
 
     for (let p = lo; p <= hi; p++) {
       const idx = p - variantResult.cmin;
@@ -283,16 +261,17 @@ export const ChromatogramCanvas: React.FC = () => {
           if (baseW >= 8) {
             ctx.font = `bold ${basePx}px sans-serif`;
             ctx.textAlign = 'center';
-            ctx.fillText(b, posToX(p), 66);
+            ctx.fillText(b, posToX(p), 72);
           } else {
-            ctx.fillRect(posToX(p - 0.5), 58, baseW, 14);
+            ctx.fillRect(posToX(p - 0.5), 64, baseW, 14);
           }
         }
       }
     }
 
+    // 4. Found 序列搜尋軌道
     if (hasFoundLane) {
-      const laneTop = 78;
+      const laneTop = 84;
       const laneH = 18;
       const laneMidY = laneTop + laneH / 2;
 
@@ -350,30 +329,54 @@ export const ChromatogramCanvas: React.FC = () => {
       ctx.restore();
     }
 
+    // 5. 預先計算每個樣本的單調內插座標與視窗內波形點
     const winData = active.map((sample) => {
       const rd = alignment.reads[sample.id];
       if (!rd || !rd.ok) return null;
-      const [tStart, tEnd] = coordToTraceRange(rd, lo - 0.5, hi + 0.5);
+      const warp = getReadWarp(rd);
+      const [tStart, tEnd] = getTraceWindow(warp.ct, lo - 0.5, hi + 0.5);
+      if (tEnd < tStart) return null;
+
+      // 若點數過多，等距抽樣避免效能與檔案體積膨脹
+      const totalPts = tEnd - tStart + 1;
+      const stride = totalPts > 4000 ? Math.ceil(totalPts / 4000) : 1;
       const pts: { t: number; c: number }[] = [];
       let localMax = 1;
-      for (let t = tStart; t <= tEnd; t++) {
-        const c = traceIndexToCoord(rd, t);
-        if (c >= lo - 0.5 && c <= hi + 0.5) {
-          pts.push({ t, c });
-          const m = Math.max(rd.trace.A[t], rd.trace.C[t], rd.trace.G[t], rd.trace.T[t]);
-          if (m > localMax) localMax = m;
-        }
+      for (let t = tStart; t <= tEnd; t += stride) {
+        const c = warp.ct[t];
+        pts.push({ t, c });
+        const m = Math.max(rd.trace.A[t], rd.trace.C[t], rd.trace.G[t], rd.trace.T[t]);
+        if (m > localMax) localMax = m;
       }
-      return { rd, pts, localMax };
+      return { rd, warp, pts, localMax };
     });
 
     const globalMax = Math.max(1, ...winData.map((w) => (w ? w.localMax : 0)));
     const gapPx = gapLines * basePx * 0.6;
+    const events = variantResult.events || [];
 
+    // 6. 逐樣本繪製：移碼區間底色、樣本標籤、波峰與鹼基字母
     active.forEach((sample, i) => {
       const w = winData[i];
       const yTop = hdrH + i * rowH;
       const yBot = yTop + rowH - gapPx;
+
+      // 繪製該樣本的移碼 (Frame-shift / Partial INDEL) 區間底色
+      if (showVar && events.length > 0) {
+        events.forEach((ev) => {
+          if (ev.sampleId === sample.id) {
+            const sPos = Number((ev as any).lo ?? (ev as any).bp ?? 0);
+            const ePos = Number((ev as any).hi ?? (ev as any).bp ?? 0);
+            const x1 = posToX(Math.max(sPos - 0.5, lo - 0.5));
+            const x2 = posToX(Math.min(ePos + 0.5, hi + 0.5));
+            if (x2 > x1) {
+              const evType: VariantType = ev.k > 0 ? 'DEL' : 'INS';
+              ctx.fillStyle = hexToRgba(VAR_DARK[evType], 0.14);
+              ctx.fillRect(x1, yTop, x2 - x1, rowH - gapPx / 2);
+            }
+          }
+        });
+      }
 
       const isFlipped = Boolean(alignment.reads[sample.id]?.flipped);
       ctx.fillStyle = isFlipped ? '#B45F06' : '#222222';
@@ -392,7 +395,7 @@ export const ChromatogramCanvas: React.FC = () => {
       }
 
       if (!w) return;
-      const { rd, pts, localMax } = w;
+      const { rd, warp, pts, localMax } = w;
       const denom = scaleMode === 'shared' ? globalMax : localMax;
       const letterSpace = showLetters ? basePx + 4 : 2;
       const traceH = Math.max(10, rowH - gapPx - letterSpace);
@@ -422,13 +425,15 @@ export const ChromatogramCanvas: React.FC = () => {
       });
       ctx.restore();
 
+      // 繪製鹼基字母（含 Insertion 位置的鹼基，並以斜體區分）
       if (showLetters && baseW >= 8) {
-        for (let bIdx = 0; bIdx < rd.coord.length; bIdx++) {
-          const c = rd.coord[bIdx];
-          if (c >= lo && c <= hi) {
+        for (let bIdx = 0; bIdx < warp.x.length; bIdx++) {
+          const c = warp.x[bIdx];
+          if (c >= lo - 0.5 && c <= hi + 0.5) {
             const b = rd.p1[bIdx];
+            const isIns = rd.coord[bIdx] === null || rd.coord[bIdx] === undefined || !Number.isFinite(rd.coord[bIdx]);
             ctx.fillStyle = BASE_COL[b] || '#333333';
-            ctx.font = `${basePx}px sans-serif`;
+            ctx.font = `${isIns ? 'italic ' : ''}${basePx}px sans-serif`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'top';
             ctx.fillText(b, posToX(c), yTop + 2);

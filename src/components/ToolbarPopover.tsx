@@ -21,18 +21,74 @@ export const ToolbarPopover: React.FC<PopoverProps> = ({
   children,
 }) => {
   const [open, setOpen] = useState(false);
+  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const boxRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{
+    dragging: boolean;
+    startMouseX: number;
+    startMouseY: number;
+    startOffX: number;
+    startOffY: number;
+  }>({
+    dragging: false,
+    startMouseX: 0,
+    startMouseY: 0,
+    startOffX: 0,
+    startOffY: 0,
+  });
 
   useEffect(() => {
     if (!open) return;
     const onDocClick = (e: MouseEvent) => {
+      if (dragStateRef.current.dragging) return;
       if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
     };
+    const onMouseMove = (e: MouseEvent) => {
+      if (!dragStateRef.current.dragging) return;
+      const dx = e.clientX - dragStateRef.current.startMouseX;
+      const dy = e.clientY - dragStateRef.current.startMouseY;
+      setOffset({
+        x: dragStateRef.current.startOffX + dx,
+        y: dragStateRef.current.startOffY + dy,
+      });
+    };
+    const onMouseUp = () => {
+      if (dragStateRef.current.dragging) {
+        dragStateRef.current.dragging = false;
+      }
+    };
+
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
   }, [open]);
+
+  const handleToggle = () => {
+    setOpen((prev) => {
+      if (!prev) setOffset({ x: 0, y: 0 });
+      return !prev;
+    });
+  };
+
+  const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.preventDefault();
+    dragStateRef.current = {
+      dragging: true,
+      startMouseX: e.clientX,
+      startMouseY: e.clientY,
+      startOffX: offset.x,
+      startOffY: offset.y,
+    };
+  };
 
   return (
     <div ref={boxRef} style={{ position: 'relative', display: 'inline-block' }}>
@@ -40,28 +96,31 @@ export const ToolbarPopover: React.FC<PopoverProps> = ({
         type="button"
         className="btn-secondary"
         title={title}
-        onClick={() => setOpen((v) => !v)}
+        onClick={handleToggle}
         style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '4px 10px' }}
       >
         {buttonLabel}
       </button>
       {open && (
         <div
+          ref={panelRef}
           style={{
             position: 'absolute',
-            top: 'calc(100% + 4px)',
-            left: 0,
-            zIndex: 1000,
+            top: `calc(100% + 4px + ${offset.y}px)`,
+            left: `${offset.x}px`,
+            zIndex: 1200,
             width,
             background: '#FFFFFF',
             border: '1px solid #CBD5E1',
             borderRadius: 6,
-            boxShadow: '0 8px 24px rgba(15, 23, 42, 0.14)',
+            boxShadow: '0 10px 28px rgba(15, 23, 42, 0.18)',
             padding: 12,
             textAlign: 'left',
           }}
         >
           <div
+            onMouseDown={handleHeaderMouseDown}
+            title="Drag to move"
             style={{
               fontWeight: 700,
               fontSize: 13,
@@ -72,9 +131,14 @@ export const ToolbarPopover: React.FC<PopoverProps> = ({
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
+              cursor: 'move',
+              userSelect: 'none',
             }}
           >
-            <span>{title}</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span style={{ color: '#94A3B8', fontSize: 12 }}>⠿</span>
+              <span>{title}</span>
+            </span>
             <button
               type="button"
               onClick={() => setOpen(false)}
@@ -106,12 +170,6 @@ export interface ExportConfig {
   dpi: number;
 }
 
-/**
- * 統一的圖表匯出進入點：
- * - PNG: 依據 cfg.dpi 縮放高解析度點陣 Canvas
- * - SVG: 使用 SvgVectorContext 輸出可編輯純向量圖
- * - PDF: 使用 PdfVectorContext 輸出可編輯純向量圖 (DPI 不影響向量幾何)
- */
 export function exportFigureWithRenderer(
   cfg: ExportConfig,
   baseFilename: string,
@@ -147,7 +205,6 @@ export function exportFigureWithRenderer(
     return;
   }
 
-  // cfg.format === 'pdf' (Pure Vector PDF 1.4)
   const pdfCtx = new PdfVectorContext(width, height);
   renderWithCtx(pdfCtx, 1);
   triggerBinaryDownload(pdfCtx.toPdfBytes(), 'application/pdf', `${baseFilename}.pdf`);

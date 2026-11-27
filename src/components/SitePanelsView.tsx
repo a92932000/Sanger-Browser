@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
-import { AlignedRead, BASE_COL, VAR_COL, VariantType } from '../types/sanger';
+import { BASE_COL, VAR_COL, VariantType } from '../types/sanger';
+import { getReadWarp, getTraceWindow } from '../utils/traceWarp';
 import { VectorDrawContext } from '../utils/vectorCanvas';
 import {
   ExportConfig,
@@ -17,42 +18,7 @@ const VAR_DARK: Record<VariantType, string> = {
   MIX: '#E07000',
 };
 
-function traceIndexToCoord(rd: AlignedRead, t: number): number {
-  const n = rd.peakPos.length;
-  if (n === 0) return t;
-  if (t <= rd.peakPos[0]) {
-    const step = n > 1 ? Math.max(1, rd.peakPos[1] - rd.peakPos[0]) : 10;
-    return rd.coord[0] - (rd.peakPos[0] - t) / step;
-  }
-  if (t >= rd.peakPos[n - 1]) {
-    const step = n > 1 ? Math.max(1, rd.peakPos[n - 1] - rd.peakPos[n - 2]) : 10;
-    return rd.coord[n - 1] + (t - rd.peakPos[n - 1]) / step;
-  }
-  let lo = 0;
-  let hi = n - 1;
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1;
-    if (rd.peakPos[mid] <= t) lo = mid;
-    else hi = mid;
-  }
-  const span = Math.max(1e-6, rd.peakPos[hi] - rd.peakPos[lo]);
-  const frac = (t - rd.peakPos[lo]) / span;
-  return rd.coord[lo] + frac * (rd.coord[hi] - rd.coord[lo]);
-}
 
-function coordToTraceRange(rd: AlignedRead, cLo: number, cHi: number): [number, number] {
-  const n = rd.peakPos.length;
-  const nt = rd.trace.A.length;
-  if (n === 0 || nt === 0) return [0, -1];
-  let idxLo = 0;
-  while (idxLo < n - 1 && rd.coord[idxLo] < cLo) idxLo++;
-  let idxHi = idxLo;
-  while (idxHi < n - 1 && rd.coord[idxHi] <= cHi) idxHi++;
-
-  const tStart = Math.max(0, Math.floor(rd.peakPos[Math.max(0, idxLo - 1)]));
-  const tEnd = Math.min(nt - 1, Math.ceil(rd.peakPos[Math.min(n - 1, idxHi + 1)]));
-  return [tStart, tEnd];
-}
 
 export const SitePanelsView: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -62,6 +28,8 @@ export const SitePanelsView: React.FC = () => {
 
   const setViewport = useDisplayStore((s) => s.setViewport);
   const setActiveTab = useDisplayStore((s) => s.setActiveTab);
+  const spFilter = useDisplayStore((s) => s.spFilter);
+  const updateDisplay = useDisplayStore((s) => s.updateDisplay);
 
   const [showLetters, setShowLetters] = useState(true);
   const [scaleMode, setScaleMode] = useState<'cell' | 'site' | 'sample'>('cell');
@@ -75,14 +43,10 @@ export const SitePanelsView: React.FC = () => {
   const [lwd, setLwd] = useState(1.5);
   const [gapLines, setGapLines] = useState(0.5);
 
-  const [draftMin, setDraftMin] = useState('');
-  const [draftMax, setDraftMax] = useState('');
-  const [draftList, setDraftList] = useState('');
-  const [filterCfg, setFilterCfg] = useState<{ min: number | null; max: number | null; list: number[] }>({
-    min: null,
-    max: null,
-    list: [],
-  });
+  const [draftMin, setDraftMin] = useState(spFilter.draftMin);
+  const [draftMax, setDraftMax] = useState(spFilter.draftMax);
+  const [draftList, setDraftList] = useState<string>(spFilter.draftList);
+  const filterCfg = spFilter;
   const [previewCfg, setPreviewCfg] = useState<ExportConfig | null>(null);
 
   const active = samples.filter((s) => s.use && alignment?.reads[s.id]?.ok);
@@ -200,18 +164,19 @@ export const SitePanelsView: React.FC = () => {
       return active.map((sample) => {
         const rd = alignment.reads[sample.id];
         if (!rd || !rd.ok) return null;
-        const [tStart, tEnd] = coordToTraceRange(rd, lo, hi);
+        const warp = getReadWarp(rd);
+        const [tStart, tEnd] = getTraceWindow(warp.ct, lo, hi);
         const pts: { t: number; c: number }[] = [];
         let localMax = 1;
         for (let t = tStart; t <= tEnd; t++) {
-          const c = traceIndexToCoord(rd, t);
+          const c = warp.ct[t];
           if (c >= lo && c <= hi) {
             pts.push({ t, c });
             const m = Math.max(rd.trace.A[t], rd.trace.C[t], rd.trace.G[t], rd.trace.T[t]);
             if (m > localMax) localMax = m;
           }
         }
-        return { rd, pts, localMax };
+        return { rd, warp, pts, localMax };
       });
     });
 
@@ -296,9 +261,9 @@ export const SitePanelsView: React.FC = () => {
         });
 
         if (showLetters) {
-          for (let bIdx = 0; bIdx < rd.coord.length; bIdx++) {
-            const c = rd.coord[bIdx];
-            if (c >= site.pos - flank && c <= site.pos + flank) {
+          for (let bIdx = 0; bIdx < cell.warp.x.length; bIdx++) {
+            const c = cell.warp.x[bIdx];
+            if (c >= lo && c <= hi) {
               const base = rd.p1[bIdx];
               const bx = x0 + ((c - lo) / (hi - lo)) * panelW;
               ctx.fillStyle = BASE_COL[base] || '#333333';
@@ -540,12 +505,17 @@ export const SitePanelsView: React.FC = () => {
               onClick={() => {
                 const nums = draftList
                   .split(/[\s,;]+/)
-                  .map((x) => parseInt(x, 10))
-                  .filter((n) => Number.isFinite(n));
-                setFilterCfg({
-                  min: draftMin.trim() ? Number(draftMin) : null,
-                  max: draftMax.trim() ? Number(draftMax) : null,
-                  list: nums,
+                  .map((x: string) => parseInt(x, 10))
+                  .filter((n: number) => Number.isFinite(n));
+                updateDisplay({
+                  spFilter: {
+                    draftMin,
+                    draftMax,
+                    draftList,
+                    min: draftMin.trim() ? Number(draftMin) : null,
+                    max: draftMax.trim() ? Number(draftMax) : null,
+                    list: nums,
+                  },
                 });
               }}
             >
@@ -558,7 +528,9 @@ export const SitePanelsView: React.FC = () => {
                 setDraftMin('');
                 setDraftMax('');
                 setDraftList('');
-                setFilterCfg({ min: null, max: null, list: [] });
+                updateDisplay({
+                  spFilter: { draftMin: '', draftMax: '', draftList: '', min: null, max: null, list: [] },
+                });
               }}
             >
               Clear

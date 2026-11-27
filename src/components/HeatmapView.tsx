@@ -38,6 +38,7 @@ export const HeatmapView: React.FC = () => {
   const diffOnly = useDisplayStore((s) => s.diffOnly);
   const center = useDisplayStore((s) => s.center);
   const span = useDisplayStore((s) => s.span);
+  const hmFilter = useDisplayStore((s) => s.hmFilter);
   const updateDisplay = useDisplayStore((s) => s.updateDisplay);
   const setViewport = useDisplayStore((s) => s.setViewport);
   const setActiveTab = useDisplayStore((s) => s.setActiveTab);
@@ -47,14 +48,10 @@ export const HeatmapView: React.FC = () => {
   const [cellPt, setCellPt] = useState(10);
   const [hmLabelPt, setHmLabelPt] = useState(10);
 
-  const [draftMin, setDraftMin] = useState('');
-  const [draftMax, setDraftMax] = useState('');
-  const [draftList, setDraftList] = useState('');
-  const [filterCfg, setFilterCfg] = useState<{ min: number | null; max: number | null; list: number[] }>({
-    min: null,
-    max: null,
-    list: [],
-  });
+  const [draftMin, setDraftMin] = useState(hmFilter.draftMin);
+  const [draftMax, setDraftMax] = useState(hmFilter.draftMax);
+  const [draftList, setDraftList] = useState<string>(hmFilter.draftList);
+  const filterCfg = hmFilter;
   const [previewCfg, setPreviewCfg] = useState<ExportConfig | null>(null);
 
   const active = samples.filter((s) => s.use && alignment?.reads[s.id]?.ok);
@@ -449,12 +446,17 @@ export const HeatmapView: React.FC = () => {
                 onClick={() => {
                   const nums = draftList
                     .split(/[\s,;]+/)
-                    .map((x) => parseInt(x, 10))
-                    .filter((n) => Number.isFinite(n));
-                  setFilterCfg({
-                    min: draftMin.trim() ? Number(draftMin) : null,
-                    max: draftMax.trim() ? Number(draftMax) : null,
-                    list: nums,
+                    .map((x: string) => parseInt(x, 10))
+                    .filter((n: number) => Number.isFinite(n));
+                  updateDisplay({
+                    hmFilter: {
+                      draftMin,
+                      draftMax,
+                      draftList,
+                      min: draftMin.trim() ? Number(draftMin) : null,
+                      max: draftMax.trim() ? Number(draftMax) : null,
+                      list: nums,
+                    },
                   });
                 }}
               >
@@ -467,7 +469,9 @@ export const HeatmapView: React.FC = () => {
                   setDraftMin('');
                   setDraftMax('');
                   setDraftList('');
-                  setFilterCfg({ min: null, max: null, list: [] });
+                  updateDisplay({
+                    hmFilter: { draftMin: '', draftMax: '', draftList: '', min: null, max: null, list: [] },
+                  });
                 }}
               >
                 Clear
