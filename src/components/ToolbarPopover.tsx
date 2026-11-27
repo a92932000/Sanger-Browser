@@ -242,10 +242,10 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
       buttonLabel={
         <>
           <span>⬇</span>
-          <span>Download</span>
+          <span>Export</span>
         </>
       }
-      title="Download figure"
+      title="Export figure"
       width={260}
     >
       <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
@@ -358,7 +358,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
         style={{ marginTop: 4, width: '100%' }}
         onClick={() => onDownload(currentCfg)}
       >
-        Download
+        Export figure
       </button>
     </ToolbarPopover>
   );

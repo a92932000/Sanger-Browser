@@ -1,3 +1,8 @@
+import { registerWorkerDispatcher, dispatchAb1FilesToStore, collectFilesFromDirectoryHandle } from './utils/storeBridge';
+import { LocalDatabaseModal } from './components/LocalDatabaseModal';
+import { StartupWizardModal } from './components/StartupWizardModal';
+import { bindDirectoryForNotes } from './utils/noteStorage';
+import { SamplesTabView } from './components/SamplesTabView';
 import React, { useEffect, useRef, useState } from 'react';
 import { useAnalysisStore } from './store/analysisStore';
 import { useDisplayStore, ActiveTab } from './store/displayStore';
@@ -8,7 +13,44 @@ import { HeatmapView } from './components/HeatmapView';
 import { SampleMeta, VAR_COL } from './types/sanger';
 import './styles.css';
 
+interface FastaSeqEntry {
+  name: string;
+  seq: string;
+}
+
+function parseMultiFastaText(text: string): FastaSeqEntry[] {
+  const entries: FastaSeqEntry[] = [];
+  let curName = '';
+  let curSeq: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('>')) {
+      if (curName) {
+        entries.push({ name: curName, seq: curSeq.join('') });
+      }
+      curName = line.slice(1).trim().split(/\s+/)[0] || `Sequence_${entries.length + 1}`;
+      curSeq = [];
+    } else {
+      curSeq.push(line.replace(/[^A-Za-z-]/g, ''));
+    }
+  }
+  if (curName) {
+    entries.push({ name: curName, seq: curSeq.join('') });
+  }
+  return entries;
+}
+
 export const App: React.FC = () => {
+  const [wizardOpen, setWizardOpen] = React.useState(true);
+  const [dbModalOpen, setDbModalOpen] = React.useState(false);
+  const [dbActiveLabel, setDbActiveLabel] = React.useState('');
+  const [fastaEntries, setFastaEntries] = React.useState<FastaSeqEntry[]>([]);
+  const [selectedFastaIdx, setSelectedFastaIdx] = React.useState(0);
+  const folderPickerRef = React.useRef<HTMLInputElement | null>(null);
+  const ab1InputSidebarRef = React.useRef<HTMLInputElement | null>(null);
+  const refInputSidebarRef = React.useRef<HTMLInputElement | null>(null);
+  const autoTrimmedOnIngestRef = React.useRef(false);
   const workerRef = useRef<Worker | null>(null);
   const [regionInput, setRegionInput] = useState('');
   const [dragSampleIdx, setDragSampleIdx] = useState<number | null>(null);
@@ -151,6 +193,7 @@ export const App: React.FC = () => {
           }));
         }
 
+        autoTrimmedOnIngestRef.current = true;
         setIngestionResult(msg.cores, msg.alignment, nextSamples, msg.errors || []);
 
         const vRes = useAnalysisStore.getState().variantResult;
@@ -168,6 +211,44 @@ export const App: React.FC = () => {
     };
 
     workerRef.current = w;
+    registerWorkerDispatcher(async (files: File[], overrideRef?: { text: string; name: string } | null) => {
+      const store = useAnalysisStore.getState();
+      let effectiveFastaText = overrideRef ? overrideRef.text : store.fastaText;
+      let effectiveFastaName = overrideRef ? overrideRef.name : store.fastaName;
+      if (effectiveFastaText) {
+        const parsedEntries = parseMultiFastaText(effectiveFastaText);
+        if (parsedEntries.length > 0) {
+          setFastaEntries(parsedEntries);
+          setSelectedFastaIdx(0);
+          effectiveFastaText = `>${parsedEntries[0].name}\n${parsedEntries[0].seq}\n`;
+        }
+        store.setFasta(effectiveFastaText, effectiveFastaName);
+      }
+      const targetFastaText = effectiveFastaText;
+      const targetFastaName = effectiveFastaName;
+      store.setProcessing(true, `Parsing and aligning ${files.length} file(s)...`);
+      autoTrimmedOnIngestRef.current = true;
+      const batchTs = Date.now();
+      const fileEntries = await Promise.all(
+        files.map(async (file, idx) => ({
+          id: `s_${batchTs}_${idx}`,
+          name: file.name,
+          buffer: await file.arrayBuffer(),
+        }))
+      );
+      const transferables = fileEntries.map((item) => item.buffer);
+      w.postMessage(
+        {
+          type: 'PARSE_AND_ALIGN',
+          files: fileEntries,
+          fastaText: targetFastaText,
+          fastaName: targetFastaName,
+          trim5: store.settings.trim5,
+          trim3: store.settings.trim3,
+        },
+        transferables
+      );
+    });
     return () => w.terminate();
   }, []);
 
@@ -299,6 +380,88 @@ export const App: React.FC = () => {
     : [];
   const hasControlSample = samples.some((s) => s.use && s.ctl);
 
+  const triggerRealignWithFasta = (fastaTextVal: string | null, fastaNameVal: string | null) => {
+    setFasta(fastaTextVal, fastaNameVal);
+    const curCores = useAnalysisStore.getState().cores;
+    if (workerRef.current && curCores && Object.keys(curCores).length > 0) {
+      setProcessing(true, fastaNameVal ? `Re-aligning to ${fastaNameVal}...` : 'Re-aligning to consensus...');
+      workerRef.current.postMessage({
+        type: 'REALIGN_ONLY',
+        cores: curCores,
+        fastaText: fastaTextVal,
+        trim5: settings.trim5,
+        trim3: settings.trim3,
+      });
+    }
+  };
+
+  const prepareFastaOverride = async (
+    file: File | null
+  ): Promise<{ text: string; name: string } | null> => {
+    if (!file) {
+      setFastaEntries([]);
+      setSelectedFastaIdx(0);
+      return null;
+    }
+    const txt = await file.text();
+    const entries = parseMultiFastaText(txt);
+    setFastaEntries(entries);
+    setSelectedFastaIdx(0);
+    if (entries.length > 0) {
+      return {
+        text: `>${entries[0].name}\n${entries[0].seq}\n`,
+        name: file.name,
+      };
+    }
+    return { text: txt, name: file.name };
+  };
+
+  const applyFastaFileWithAutoSelect = async (file: File) => {
+    const override = await prepareFastaOverride(file);
+    if (override) {
+      triggerRealignWithFasta(override.text, override.name);
+    }
+  };
+
+  const handleAb1Open = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length === 0) return;
+    setDbActiveLabel('');
+    await bindDirectoryForNotes(null);
+    await dispatchAb1FilesToStore(files);
+  };
+
+  const handleOpenFolderFiles = async (fileList: FileList | File[]) => {
+    const allFiles = Array.from(fileList);
+    const ab1s = allFiles.filter((f) => /\.(ab1|abi|scf)$/i.test(f.name));
+    if (ab1s.length === 0) return;
+    const fastas = allFiles.filter((f) => /\.(fa|fasta|fna)$/i.test(f.name));
+    const preferredRef =
+      fastas.find((f) => /ref|reference/i.test(f.name)) || fastas[0] || null;
+    setDbActiveLabel('');
+    await bindDirectoryForNotes(null);
+    const overrideRef = await prepareFastaOverride(preferredRef);
+    await dispatchAb1FilesToStore(ab1s, overrideRef);
+  };
+
+  const handleOpenFolderDialog = async () => {
+    if ('showDirectoryPicker' in window) {
+      try {
+        const dirHandle = await (window as any).showDirectoryPicker();
+        const { ab1Files, preferredRef } = await collectFilesFromDirectoryHandle(dirHandle);
+        if (ab1Files.length === 0) return;
+        setDbActiveLabel('');
+        const overrideRef = await prepareFastaOverride(preferredRef);
+        await dispatchAb1FilesToStore(ab1Files, overrideRef);
+        return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+    folderPickerRef.current?.click();
+  };
+
   return (
     <div className="app-shell">
       <header className="top-header">
@@ -313,64 +476,216 @@ export const App: React.FC = () => {
       <div className="main-layout">
         {sidebarOpen && (
           <aside className="sidebar">
-            <div className="step-title">1 · Ploidy of the samples</div>
-            <select
-              className="full-select"
-              value={globalPloidy ?? ''}
-              onChange={(e) => setGlobalPloidy(Number(e.target.value))}
-            >
-              <option value="" disabled>
-                Select ploidy...
-              </option>
-              <option value={1}>1 (haploid)</option>
-              <option value={2}>2 (diploid)</option>
-              <option value={3}>3 (triploid)</option>
-              <option value={4}>4 (tetraploid)</option>
-              <option value={5}>5</option>
-              <option value={6}>6 (hexaploid)</option>
-              <option value={8}>8 (octoploid)</option>
-            </select>
-
-            {globalPloidy === null ? (
-              <div className="warn-box">
-                Choose the ploidy first - then the file upload appears.
-              </div>
-            ) : (
-              <>
-                <div className="small-note">
-                  Applied to all samples; each sample can be changed in the Samples tab.
-                </div>
-                <div className="step-title">2 · Upload .ab1</div>
-                <input
-                  type="file"
-                  multiple
-                  accept=".ab1,.abi,.scf"
-                  onChange={handleAb1Upload}
-                  className="file-input"
-                />
-                {samples.length > 0 && (
-                  <div className="small-note">{samples.length} file(s) loaded.</div>
-                )}
-              </>
-            )}
-
-            <div className="step-title">3 · Reference FASTA (optional)</div>
-            <input
-              type="file"
-              accept=".fa,.fasta,.fna,.txt"
-              onChange={handleFastaUpload}
-              className="file-input"
-            />
-            {fastaName && (
-              <div className="small-note" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>Ref: {fastaName}</span>
-                <button className="btn-xs" onClick={handleClearFasta}>
-                  Clear
+            <div className="step-title"><div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {/* Step 1: Sample ploidy */}
+            <div style={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 8, padding: '10px 12px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <span style={{ fontWeight: 700, fontSize: 13, color: '#0F172A' }}>
+                  1 · Sample ploidy
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setWizardOpen(true)}
+                  style={{
+                    fontSize: 11,
+                    padding: '2px 8px',
+                    borderRadius: 4,
+                    border: '1px solid #CBD5E1',
+                    background: '#F8FAFC',
+                    color: '#334155',
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                  }}
+                  title="Open step-by-step setup wizard"
+                >
+                  Wizard
                 </button>
               </div>
-            )}
+              <select
+                value={globalPloidy ?? 2}
+                onChange={(e) => setGlobalPloidy(Number(e.target.value))}
+                style={{ width: '100%', padding: '5px 8px', borderRadius: 5, border: '1px solid #CBD5E1', fontSize: 13 }}
+              >
+                <option value={1}>1 (haploid)</option>
+                <option value={2}>2 (diploid)</option>
+                <option value={3}>3 (triploid)</option>
+                <option value={4}>4 (tetraploid)</option>
+                <option value={6}>6 (hexaploid)</option>
+              </select>
+              <div style={{ fontSize: 11, color: '#64748B', marginTop: 5, lineHeight: 1.4 }}>
+                Default copy number for all samples; customizable per sample in the Samples tab.
+              </div>
+            </div>
 
-            <div className="step-title">4 · Variant detection</div>
+            {/* Step 2: Open sequencing data */}
+            <div style={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 8, padding: '10px 12px' }}>
+              <div style={{ fontWeight: 700, fontSize: 13, color: '#0F172A', marginBottom: 8 }}>
+                2 · Open sequencing data
+              </div>
+
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ width: '100%', padding: '6px 10px', fontSize: 12, fontWeight: 600, marginBottom: 6 }}
+                onClick={() => ab1InputSidebarRef.current?.click()}
+              >
+                Open .ab1 files
+              </button>
+              <input
+                ref={ab1InputSidebarRef}
+                type="file"
+                multiple
+                accept=".ab1,.abi,.scf"
+                style={{ display: 'none' }}
+                onChange={handleAb1Open}
+              />
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginBottom: 8 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 12, padding: '5px 8px' }}
+                  onClick={handleOpenFolderDialog}
+                >
+                  Open folder
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 12, padding: '5px 8px' }}
+                  onClick={() => setDbModalOpen(true)}
+                >
+                  Database
+                </button>
+              </div>
+              <input
+                ref={folderPickerRef}
+                type="file"
+                multiple
+                // @ts-ignore
+                webkitdirectory=""
+                directory=""
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void handleOpenFolderFiles(e.target.files);
+                  }
+                }}
+              />
+
+              <div style={{ fontSize: 11, color: '#475569' }}>
+                {samples.length > 0 ? `${samples.length} file(s) loaded` : 'No files opened yet'}
+              </div>
+
+              {dbActiveLabel && (
+                <div
+                  style={{
+                    fontSize: 11,
+                    background: '#EFF6FF',
+                    color: '#1D4ED8',
+                    padding: '4px 8px',
+                    borderRadius: 4,
+                    marginTop: 6,
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  DB: {dbActiveLabel}
+                </div>
+              )}
+
+              {/* Optional Reference FASTA */}
+              <div style={{ borderTop: '1px solid #E2E8F0', marginTop: 10, paddingTop: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: '#334155' }}>
+                    Reference FASTA <span style={{ fontWeight: 400, color: '#64748B' }}>(optional)</span>
+                  </span>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 11, padding: '2px 8px' }}
+                      onClick={() => refInputSidebarRef.current?.click()}
+                    >
+                      Open FASTA
+                    </button>
+                    {fastaName && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 11, padding: '2px 6px' }}
+                        onClick={() => {
+                          setFastaEntries([]);
+                          setSelectedFastaIdx(0);
+                          triggerRealignWithFasta(null, null);
+                        }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  ref={refInputSidebarRef}
+                  type="file"
+                  accept=".fa,.fasta,.fna,.txt"
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    if (f) await applyFastaFileWithAutoSelect(f);
+                  }}
+                />
+
+                {fastaName ? (
+                  <div style={{ fontSize: 11, color: '#059669', marginBottom: 4, wordBreak: 'break-all' }}>
+                    File: {fastaName}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11, color: '#64748B', marginBottom: 4 }}>
+                    Using auto-generated consensus sequence.
+                  </div>
+                )}
+
+                {fastaEntries.length > 0 && (
+                  <div style={{ marginTop: 6 }}>
+                    <div style={{ fontSize: 11, color: '#475569', marginBottom: 3 }}>
+                      Reference sequence:
+                    </div>
+                    <select
+                      value={fastaText ? String(selectedFastaIdx) : 'consensus'}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === 'consensus') {
+                          triggerRealignWithFasta(null, null);
+                        } else {
+                          const idx = Number(val);
+                          setSelectedFastaIdx(idx);
+                          const entry = fastaEntries[idx];
+                          if (entry) {
+                            triggerRealignWithFasta(`>${entry.name}\n${entry.seq}\n`, `${entry.name}.fa`);
+                          }
+                        }
+                      }}
+                      style={{ width: '100%', padding: '4px 6px', fontSize: 12, borderRadius: 4, border: '1px solid #CBD5E1' }}
+                    >
+                      <option value="consensus">Auto Consensus</option>
+                      {fastaEntries.map((ent, idx) => (
+                        <option key={idx} value={String(idx)}>
+                          {ent.name} ({ent.seq.length} bp)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              <div style={{ fontSize: 11, color: '#64748B', marginTop: 8, lineHeight: 1.35 }}>
+                Runs locally in your browser; no files leave your device.
+              </div>
+            </div>
+
+            {/* Step 3: Variant detection */}
+            <div style={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 8, padding: '10px 12px' }}>
+              <div className="step-title">3 · Variant detection</div>
             <label className="chk-row">
               <input
                 type="checkbox"
@@ -444,6 +759,10 @@ export const App: React.FC = () => {
               />
               <span>Detect partial indels (frame-shifted signal)</span>
             </label>
+          
+            </div>
+            </div>
+            </div>
           </aside>
         )}
 
@@ -670,262 +989,7 @@ export const App: React.FC = () => {
 
           <div className="tab-panel">
             {/* TAB 1: SAMPLES */}
-            {activeTab === 'samples' && (
-              <>
-                {!hasData ? (
-                  <div className="quick-start">
-                    <h4>Quick start</h4>
-                    <ol>
-                      <li>
-                        Choose the ploidy of the samples (left panel), then upload several{' '}
-                        <code>.ab1</code> files from the same region.
-                      </li>
-                      <li>Optional: upload the reference FASTA for exact indel positions.</li>
-                      <li>Back here: name the samples, tick the control sample(s), check the ploidy.</li>
-                      <li>
-                        Browse the <strong>Chromatogram</strong>, <strong>Heatmap</strong> and{' '}
-                        <strong>Site Panels</strong> tabs. See Help (English / 中文).
-                      </li>
-                    </ol>
-                  </div>
-                ) : (
-                  <>
-                    {!hasControlSample && (
-                      <div className="warn-box">
-                        No control sample is ticked (Ctrl column) — allele ratios use the majority
-                        base across all samples as REF.
-                      </div>
-                    )}
-                    <div className="samples-grid">
-                      {/* Left 8-col card: Sample Table */}
-                      <div className="card">
-                        <div className="card-title">Samples</div>
-                        <div style={{ maxHeight: 560, overflowY: 'auto' }}>
-                          <table className="data-table">
-                            <thead>
-                              <tr>
-                                <th>#</th>
-                                <th>Move</th>
-                                <th>Show</th>
-                                <th>Ctrl</th>
-                                <th>Ploidy</th>
-                                <th>Est.</th>
-                                <th style={{ minWidth: 180 }}>Display name</th>
-                                <th>File</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {samples.map((s, idx) => (
-                                <tr
-                          key={s.id}
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            if (dragOverIdx !== idx) setDragOverIdx(idx);
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            if (dragSampleIdx !== null && dragSampleIdx !== idx) {
-                              reorderSamples(dragSampleIdx, idx);
-                            }
-                            setDragSampleIdx(null);
-                            setDragOverIdx(null);
-                          }}
-                          onDragEnd={() => {
-                            setDragSampleIdx(null);
-                            setDragOverIdx(null);
-                          }}
-                          style={{
-                                                        background:
-                              dragOverIdx === idx && dragSampleIdx !== idx
-                                ? '#E0F2FE'
-                                : undefined,
-                            borderTop:
-                              dragOverIdx === idx && dragSampleIdx !== idx
-                                ? '2px solid #0284C7'
-                                : undefined,
-                          }}
-                        >
-                                  <td
-                            draggable
-                            onDragStart={(e) => {
-                              setDragSampleIdx(idx);
-                              e.dataTransfer.effectAllowed = 'move';
-                              const rowEl = e.currentTarget.closest('tr');
-                              if (rowEl) {
-                                e.dataTransfer.setDragImage(rowEl, 20, 16);
-                              }
-                            }}
-                            style={{
-                              cursor: 'grab',
-                              userSelect: 'none',
-                              color: '#475569',
-                              fontWeight: 600,
-                              whiteSpace: 'nowrap',
-                            }}
-                            title="Drag # cell to reorder row"
-                          >
-                            <span style={{ color: '#94A3B8', marginRight: 5 }}>⋮⋮</span>
-                            {idx + 1}
-                          </td>
-                                  <td>
-                                    <input
-                                      type="checkbox"
-                                      checked={s.sel}
-                                      onChange={(e) =>
-                                        updateSampleDisplayOnly(s.id, { sel: e.target.checked })
-                                      }
-                                    />
-                                  </td>
-                                  <td>
-                                    <input
-                                      type="checkbox"
-                                      checked={s.use}
-                                      onChange={(e) =>
-                                        updateSampleBio(s.id, { use: e.target.checked })
-                                      }
-                                    />
-                                  </td>
-                                  <td>
-                                    <input
-                                      type="checkbox"
-                                      checked={s.ctl}
-                                      onChange={(e) =>
-                                        updateSampleBio(s.id, { ctl: e.target.checked })
-                                      }
-                                    />
-                                  </td>
-                                  <td>
-                                    <input
-                                      type="number"
-                                      min={1}
-                                      max={12}
-                                      style={{ width: 54 }}
-                                      value={s.ploidy}
-                                      onChange={(e) =>
-                                        updateSampleBio(s.id, { ploidy: Number(e.target.value) })
-                                      }
-                                    />
-                                  </td>
-                                  <td style={{ color: '#888' }} title="Estimated ploidy">
-                                    {s.ploidyEst ?? '?'}
-                                  </td>
-                                  <td>
-                                    <input
-                                      type="text"
-                                      style={{ width: '100%' }}
-                                      value={s.name}
-                                      onChange={(e) =>
-                                        updateSampleDisplayOnly(s.id, { name: e.target.value })
-                                      }
-                                    />
-                                  </td>
-                                  <td style={{ fontSize: 11, color: '#64748B' }}>{s.file}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-
-                      {/* Right 4-col stack: Order, Show/Hide, Control & Ploidy, Rename */}
-                      <div>
-                        <div className="card">
-                          <div className="card-title">Order</div>
-                          <div className="small-note" style={{ marginBottom: 6 }}>
-                            Tick Move for the samples to reorder, then:
-                          </div>
-                          <div className="btnrow">
-                            <button onClick={() => moveSelectedSamples('up')}>▲ Up</button>
-                            <button onClick={() => moveSelectedSamples('down')}>▼ Down</button>
-                            <button onClick={() => moveSelectedSamples('top')}>⤒ Top</button>
-                            <button onClick={() => moveSelectedSamples('bottom')}>⤓ Bottom</button>
-                          </div>
-                          <div className="btnrow">
-                            <button onClick={() => selectAllSamples(true)}>Select all</button>
-                            <button onClick={() => selectAllSamples(false)}>Select none</button>
-                          </div>
-                          <div className="btnrow">
-                            <button onClick={sortSamplesAZ}>Sort A→Z</button>
-                            <button onClick={reverseSamplesOrder}>Reverse order</button>
-                          </div>
-                          <div className="small-note" style={{ margin: '4px 0' }}>
-                            Group samples with similar genotypes (clustering of allele ratios at
-                            detected variant sites; hidden samples go last):
-                          </div>
-                          <div className="btnrow">
-                            <button onClick={sortSamplesBySimilarity}>Order by similarity</button>
-                          </div>
-                        </div>
-
-                        <div className="card">
-                          <div className="card-title">Show / hide</div>
-                          <div className="small-note" style={{ marginBottom: 6 }}>
-                            Hidden samples are left out of every plot and of variant detection.
-                          </div>
-                          <div className="btnrow">
-                            <button onClick={hideSelectedSamples}>Hide selected</button>
-                            <button onClick={showSelectedSamples}>Show selected</button>
-                          </div>
-                        </div>
-
-                        <div className="card">
-                          <div className="card-title">Control &amp; ploidy</div>
-                          <div className="small-note" style={{ marginBottom: 6 }}>
-                            Ctrl = control sample(s) defining REF allele. Ploidy = copies per
-                            genome. Est. = program estimate from second/main peak ratios; ? = too
-                            little evidence.
-                          </div>
-                          <div className="btnrow">
-                            <button onClick={applyEstimatedPloidyAll}>
-                              Apply estimated ploidy to all samples
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="card">
-                          <div className="card-title">Rename</div>
-                          <div className="btnrow">
-                            <button onClick={trimCommonPrefixSuffix}>
-                              Remove common prefix/suffix
-                            </button>
-                            <button onClick={resetSampleNames}>Reset to file names</button>
-                          </div>
-                          <div className="btnrow" style={{ marginTop: 6 }}>
-                            <input
-                              type="text"
-                              placeholder="Find"
-                              style={{ width: 95 }}
-                              value={frFind}
-                              onChange={(e) => setFrFind(e.target.value)}
-                            />
-                            <input
-                              type="text"
-                              placeholder="Replace with"
-                              style={{ width: 95 }}
-                              value={frRepl}
-                              onChange={(e) => setFrRepl(e.target.value)}
-                            />
-                            <label className="chk-inline">
-                              <input
-                                type="checkbox"
-                                checked={frRegex}
-                                onChange={(e) => setFrRegex(e.target.checked)}
-                              />
-                              Regex
-                            </label>
-                            <button
-                              onClick={() => findReplaceSampleNames(frFind, frRepl, frRegex)}
-                            >
-                              Apply
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </>
-                )}
-              </>
-            )}
+            {activeTab === 'samples' && <SamplesTabView />}
 
             {/* TAB 2: CHROMATOGRAM */}
             {activeTab === 'chromatogram' && <ChromatogramCanvas />}
@@ -1142,6 +1206,25 @@ export const App: React.FC = () => {
           </div>
         </main>
       </div>
+      <StartupWizardModal
+        open={wizardOpen}
+        onClose={() => setWizardOpen(false)}
+        onApplyFasta={applyFastaFileWithAutoSelect}
+        onOpenDatabaseModal={() => {
+          setWizardOpen(false);
+          setDbModalOpen(true);
+        }}
+        onClearDbLabel={() => setDbActiveLabel('')}
+      />
+      <LocalDatabaseModal
+        open={dbModalOpen}
+        onClose={() => setDbModalOpen(false)}
+        onLoadDatasetFiles={async ({ ab1Files, refFile, label }) => {
+          setDbActiveLabel(label);
+          const overrideRef = await prepareFastaOverride(refFile);
+          await dispatchAb1FilesToStore(ab1Files, overrideRef);
+        }}
+      />
     </div>
   );
 };

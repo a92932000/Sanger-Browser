@@ -311,7 +311,7 @@ export const HeatmapView: React.FC = () => {
     }
   };
 
-  const handleDownload = (cfg: ExportConfig) => {
+  const handleExport = (cfg: ExportConfig) => {
     const customCellPx = cfg.sameSize ? undefined : (cfg.heightCm / 2.54) * 96;
     exportFigureWithRenderer(
       cfg,
@@ -520,7 +520,7 @@ export const HeatmapView: React.FC = () => {
           previewActive={Boolean(previewCfg && !previewCfg.sameSize)}
           onApplyPreview={(cfg) => setPreviewCfg(cfg)}
           onResetPreview={() => setPreviewCfg(null)}
-          onDownload={handleDownload}
+          onDownload={handleExport}
         />
       </div>
 

@@ -324,7 +324,7 @@ export const SitePanelsView: React.FC = () => {
     }
   };
 
-  const handleDownload = (cfg: ExportConfig) => {
+  const handleExport = (cfg: ExportConfig) => {
     const customRowH = cfg.sameSize ? undefined : (cfg.heightCm / 2.54) * 96;
     exportFigureWithRenderer(
       cfg,
@@ -545,7 +545,7 @@ export const SitePanelsView: React.FC = () => {
           previewActive={Boolean(previewCfg && !previewCfg.sameSize)}
           onApplyPreview={(cfg) => setPreviewCfg(cfg)}
           onResetPreview={() => setPreviewCfg(null)}
-          onDownload={handleDownload}
+          onDownload={handleExport}
         />
       </div>
 

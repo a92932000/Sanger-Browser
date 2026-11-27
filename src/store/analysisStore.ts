@@ -66,6 +66,8 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
   globalPloidy: null,
   cores: {},
   alignment: null,
+  refRecords: [],
+  selectedRefIdx: 0,
   fastaText: null,
   fastaName: null,
   samples: [],

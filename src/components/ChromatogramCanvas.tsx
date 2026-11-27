@@ -180,27 +180,51 @@ export const ChromatogramCanvas: React.FC = () => {
     const posToX = (p: number) => labelW + ((p - (lo - 0.5)) / nBases) * plotW;
     const baseW = plotW / nBases;
 
-    // 1. 變異位點垂直高亮色塊 + INDEL 上方文字標註 (如 del 5bp?, ins 5bp?)
+    // 1. 變異位點垂直高亮色塊 + INDEL 上方文字標註（同位點去重 + 防重疊）
     if (showVar) {
+      const drawnPositions = new Set<number>();
+      const indelTags = new Map<number, { vType: VariantType; text: string }>();
+
       variantResult.sites.forEach((site) => {
         if (site.pos >= lo - 0.5 && site.pos <= hi + 0.5) {
-          const vx = posToX(site.pos - 0.5);
           const vType: VariantType = site.type || 'SNP';
-          ctx.fillStyle = VAR_COL[vType];
-          ctx.fillRect(vx, 58, baseW, height - 62);
+          if (!drawnPositions.has(site.pos)) {
+            drawnPositions.add(site.pos);
+            const vx = posToX(site.pos - 0.5);
+            ctx.fillStyle = VAR_COL[vType];
+            ctx.fillRect(vx, 58, baseW, height - 62);
+          }
 
           if (vType === 'DEL' || vType === 'INS') {
             const tagText = String(site.alt || '').trim();
             if (tagText) {
-              ctx.fillStyle = VAR_DARK[vType];
-              ctx.font = `italic bold ${Math.max(9, labelPx - 2)}px sans-serif`;
-              ctx.textAlign = 'center';
-              ctx.textBaseline = 'bottom';
-              ctx.fillText(tagText, posToX(site.pos), 56);
+              const prev = indelTags.get(site.pos);
+              // 若同一位置有多筆記錄，優先保留最長/最具代表性的標籤，不重複疊字
+              if (!prev || tagText.length > prev.text.length) {
+                indelTags.set(site.pos, { vType, text: tagText });
+              }
             }
           }
         }
       });
+
+      // 依座標由左至右繪製 INDEL 標籤，並檢查水平間距避免相鄰標籤互撞重疊
+      const sortedTags = Array.from(indelTags.entries()).sort((a, b) => a[0] - b[0]);
+      ctx.font = `italic bold ${Math.max(9, labelPx - 2)}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      let lastTagRightX = -Infinity;
+
+      for (const [pos, info] of sortedTags) {
+        const cx = posToX(pos);
+        const tw = ctx.measureText(info.text).width;
+        const leftEdge = cx - tw / 2;
+        if (leftEdge >= lastTagRightX + 4) {
+          ctx.fillStyle = VAR_DARK[info.vType];
+          ctx.fillText(info.text, cx, 56);
+          lastTagRightX = cx + tw / 2;
+        }
+      }
 
       const legItems: VariantType[] = ['SNP', 'DEL', 'INS', 'MIX'];
       let lx = labelW + plotW;
@@ -480,7 +504,7 @@ export const ChromatogramCanvas: React.FC = () => {
 
   if (!alignment || !variantResult) return null;
 
-  const handleDownload = (cfg: ExportConfig) => {
+  const handleExport = (cfg: ExportConfig) => {
     const customTotalW = cfg.sameSize ? undefined : (cfg.widthCm / 2.54) * 96;
     const customRowH = cfg.sameSize ? undefined : (cfg.heightCm / 2.54) * 96;
     exportFigureWithRenderer(
@@ -623,7 +647,7 @@ export const ChromatogramCanvas: React.FC = () => {
           previewActive={Boolean(previewCfg && !previewCfg.sameSize)}
           onApplyPreview={(cfg) => setPreviewCfg(cfg)}
           onResetPreview={() => setPreviewCfg(null)}
-          onDownload={handleDownload}
+          onDownload={handleExport}
         />
       </div>
 
@@ -643,7 +667,7 @@ export const ChromatogramCanvas: React.FC = () => {
           }}
         >
           <span>
-            Previewing download layout ({previewCfg.widthCm} cm × {previewCfg.heightCm} cm/sample).
+            Previewing export layout ({previewCfg.widthCm} cm × {previewCfg.heightCm} cm/sample).
           </span>
           <button type="button" className="btn-secondary" onClick={() => setPreviewCfg(null)}>
             Back to screen layout
