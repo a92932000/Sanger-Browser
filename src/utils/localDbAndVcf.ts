@@ -349,3 +349,111 @@ export function generateVcfContent(params: {
 
   return lines.join('\n') + '\n';
 }
+
+
+import { FlatDatabaseDataset } from '../types/sanger';
+
+export function flattenLocalDbTree(tree: LocalDbTree): FlatDatabaseDataset[] {
+  const flat: FlatDatabaseDataset[] = [];
+  for (const sp of tree.species) {
+    for (const reg of sp.regions) {
+      for (const ds of reg.datasets) {
+        flat.push({
+          id: ds.id,
+          speciesName: sp.name,
+          regionName: reg.regionName,
+          datasetName: ds.name,
+          ab1Count: ds.ab1Count,
+          refFileName: reg.refFileName,
+          getAb1Files: ds.getAb1Files,
+          getRefFile: reg.getRefFile,
+        });
+      }
+    }
+  }
+  return flat;
+}
+
+/**
+ * 自適應掃描器：同時支援
+ * - 3 層架構：Root / Species / Region / Dataset / *.ab1 (Reference 在 Region 層)
+ * - 2 層架構：Root / Region / Dataset / *.ab1 (如 demo_file/chr10_0.21Mb/250826，Reference 在 Region 層)
+ * 完全採用 Lazy Loading，掃描階段不讀取任何 AB1 ArrayBuffer。
+ */
+export async function scanAdaptiveDirectoryHandleToDb(
+  rootHandle: FileSystemDirectoryHandle
+): Promise<LocalDbTree> {
+  const standardTree = await scanDirectoryHandleToDb(rootHandle);
+  if (standardTree.species.length > 0) {
+    return standardTree;
+  }
+
+  // Fallback to 2-tier scan: Root (as Species) -> Region -> Dataset
+  const regions: DbRegionNode[] = [];
+  for await (const [regName, regHandle] of (rootHandle as any).entries()) {
+    if (regHandle.kind !== 'directory' || regName.startsWith('.')) continue;
+
+    let chosenRefHandle: FileSystemFileHandle | null = null;
+    let chosenRefName: string | null = null;
+    const datasets: DbDatasetNode[] = [];
+
+    for await (const [childName, childHandle] of regHandle.entries()) {
+      if (childName.startsWith('.')) continue;
+
+      if (childHandle.kind === 'file' && FASTA_RE.test(childName)) {
+        if (!chosenRefHandle || PREFERRED_REF_RE.test(childName)) {
+          chosenRefHandle = childHandle;
+          chosenRefName = childName;
+        }
+      } else if (childHandle.kind === 'directory') {
+        const ab1Handles: FileSystemFileHandle[] = [];
+        const collectAb1 = async (dirH: any) => {
+          for await (const [fn, fh] of dirH.entries()) {
+            if (fn.startsWith('.')) continue;
+            if (fh.kind === 'file' && AB1_RE.test(fn)) {
+              ab1Handles.push(fh);
+            } else if (fh.kind === 'directory') {
+              await collectAb1(fh);
+            }
+          }
+        };
+        await collectAb1(childHandle);
+
+        if (ab1Handles.length > 0) {
+          datasets.push({
+            id: `${rootHandle.name}/${regName}/${childName}`,
+            name: childName,
+            ab1Count: ab1Handles.length,
+            getAb1Files: async () => {
+              const files: File[] = [];
+              for (const h of ab1Handles) {
+                files.push(await h.getFile());
+              }
+              return files;
+            },
+          });
+        }
+      }
+    }
+
+    datasets.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    if (datasets.length > 0 || chosenRefHandle) {
+      const refH = chosenRefHandle;
+      regions.push({
+        id: `${rootHandle.name}/${regName}`,
+        speciesName: rootHandle.name,
+        regionName: regName,
+        refFileName: chosenRefName,
+        getRefFile: async () => (refH ? await refH.getFile() : null),
+        datasets,
+      });
+    }
+  }
+
+  regions.sort((a, b) => a.regionName.localeCompare(b.regionName, undefined, { numeric: true }));
+  return {
+    rootName: rootHandle.name,
+    species: regions.length > 0 ? [{ name: rootHandle.name, regions }] : [],
+    sourceMode: 'fs-api',
+  };
+}

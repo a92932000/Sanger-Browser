@@ -86,6 +86,9 @@ export interface SampleMeta {
   ctl: boolean;
   ploidy: number;
   ploidyEst: number | null;
+  relativePath?: string;
+  contentHash?: string;
+  missingFile?: boolean;
 }
 
 export interface AnalysisSettings {
@@ -216,4 +219,24 @@ export interface VariantResult {
   minorMatrix: Record<string, string[]>;
   /** sampleId -> boolean array indicating insertion right after coordinate */
   insMatrix: Record<string, Uint8Array>;
+}
+
+export type SourceMode = 'none' | 'local' | 'database';
+
+export interface FastaSeqEntry {
+  id: string;
+  name: string;
+  seq: string;
+}
+
+export interface FlatDatabaseDataset {
+  id: string;
+  speciesName: string;
+  regionName: string;
+  datasetName: string;
+  ab1Count: number;
+  refFileName: string | null;
+  getAb1Files: () => Promise<File[]>;
+  getRefFile: () => Promise<File | null>;
+  getDirHandle?: () => FileSystemDirectoryHandle | null;
 }

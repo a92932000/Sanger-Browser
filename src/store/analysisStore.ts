@@ -3,25 +3,85 @@ import {
   Ab1Core,
   AlignmentBundle,
   AnalysisSettings,
+  FastaSeqEntry,
+  FlatDatabaseDataset,
   PrimerHit,
   SampleMeta,
+  SourceMode,
   VariantResult,
 } from '../types/sanger';
 import { callVariants } from '../core/variantCaller';
 import { revCompSeq } from '../core/aligner';
 
-/**
- * ANALYSIS STORE:
- * Strictly isolated from Display state (sample labels, viewport center/span, plot heights/colors).
- * Editing sample display names, reordering display, or panning NEVER triggers callVariants().
- */
+function computeStableSeqHash(seq: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  const clean = seq.toUpperCase().replace(/[^A-Z-]/g, '');
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (
+    (h1 >>> 0).toString(16).padStart(8, '0') +
+    (h2 >>> 0).toString(16).padStart(4, '0').slice(0, 4)
+  );
+}
+
+export function parseMultiFastaEntries(text: string): FastaSeqEntry[] {
+  const entries: FastaSeqEntry[] = [];
+  let curName = '';
+  let curSeq: string[] = [];
+  const flush = () => {
+    if (!curName) return;
+    const seq = curSeq.join('');
+    const hash = computeStableSeqHash(seq);
+    entries.push({
+      id: `${curName}::${hash}`,
+      name: curName,
+      seq,
+    });
+  };
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('>')) {
+      flush();
+      curName = line.slice(1).trim().split(/\s+/)[0] || `Sequence_${entries.length + 1}`;
+      curSeq = [];
+    } else {
+      curSeq.push(line.replace(/[^A-Za-z-]/g, ''));
+    }
+  }
+  flush();
+  return entries;
+}
+
 interface AnalysisState {
+  // 1. Session State
+  sessionId: string;
+  activeRequestId: number;
+  sourceMode: SourceMode;
+  activeDatasetLabel: string;
+  dbRootName: string | null;
+  dbDatasets: FlatDatabaseDataset[];
+  activeDatasetId: string | null;
+  rawFastaText: string | null;
+  recoveryBanner: string | null;
+
+  // 2. Input Data State
+  fastaEntries: FastaSeqEntry[];
+  selectedFastaId: string | null;
   globalPloidy: number | null;
   cores: Record<string, Ab1Core>;
   alignment: AlignmentBundle | null;
   fastaText: string | null;
   fastaName: string | null;
   samples: SampleMeta[];
+
+  // 3. Analysis State
   settings: AnalysisSettings;
   variantResult: VariantResult | null;
   primerHits: PrimerHit[];
@@ -29,25 +89,57 @@ interface AnalysisState {
   progressText: string;
   errors: string[];
 
+  // Actions
+  setSourceMode: (mode: SourceMode, datasetLabel?: string) => void;
+  setDatabaseCatalog: (
+    rootName: string | null,
+    datasets: FlatDatabaseDataset[],
+    activeId?: string | null
+  ) => void;
+  setActiveDatasetId: (id: string | null, label?: string) => void;
+  setRawFastaText: (raw: string | null) => void;
+  setRecoveryBanner: (msg: string | null) => void;
   setGlobalPloidy: (p: number) => void;
   setProcessing: (flag: boolean, text?: string) => void;
+  nextRequestId: () => number;
   setIngestionResult: (
-    cores: Record<string, Ab1Core>,
+    incomingCores: Record<string, Ab1Core>,
+    isDeltaCores: boolean,
     alignment: AlignmentBundle,
     samples: SampleMeta[],
-    errors: string[]
+    errors: string[],
+    precomputedVariants?: VariantResult | null
   ) => void;
+  setVariantResultOnly: (variantResult: VariantResult | null) => void;
   setFasta: (text: string | null, name: string | null) => void;
+  setFastaCatalog: (
+    entries: FastaSeqEntry[],
+    selectedId: string | null,
+    fileName: string | null
+  ) => void;
+  selectFastaEntryById: (id: string | null) => {
+    fastaText: string | null;
+    fastaName: string | null;
+  };
+  removeSamplesByIds: (ids: string[]) => Record<string, Ab1Core>;
+  clearAllSamples: () => void;
+  resetSession: () => void;
   updateAnalysisSettings: (partial: Partial<AnalysisSettings>) => void;
 
   // Sample bio actions (triggers variant re-call)
-  updateSampleBio: (id: string, partial: Partial<Pick<SampleMeta, 'use' | 'ctl' | 'ploidy'>>) => void;
+  updateSampleBio: (
+    id: string,
+    partial: Partial<Pick<SampleMeta, 'use' | 'ctl' | 'ploidy'>>
+  ) => void;
   hideSelectedSamples: () => void;
   showSelectedSamples: () => void;
   applyEstimatedPloidyAll: () => void;
 
-  // Sample display-only actions (NEVER triggers variant re-call!)
-  updateSampleDisplayOnly: (id: string, partial: Partial<Pick<SampleMeta, 'name' | 'sel'>>) => void;
+  // Sample display-only actions (NEVER triggers variant re-call)
+  updateSampleDisplayOnly: (
+    id: string,
+    partial: Partial<Pick<SampleMeta, 'name' | 'sel'>>
+  ) => void;
   reorderSamples: (fromIndex: number, toIndex: number) => void;
   selectAllSamples: (sel: boolean) => void;
   moveSelectedSamples: (dir: 'up' | 'down' | 'top' | 'bottom') => void;
@@ -62,15 +154,53 @@ interface AnalysisState {
   clearPrimers: () => void;
 }
 
+
+export type VariantWorkerDispatcher = (
+  alignment: AlignmentBundle,
+  samples: SampleMeta[],
+  settings: AnalysisSettings
+) => void;
+
+let activeVariantDispatcher: VariantWorkerDispatcher | null = null;
+
+export function registerVariantWorkerDispatcher(fn: VariantWorkerDispatcher | null) {
+  activeVariantDispatcher = fn;
+}
+
+function dispatchOrComputeVariants(
+  alignment: AlignmentBundle | null,
+  samples: SampleMeta[],
+  settings: AnalysisSettings,
+  currentVariantResult: VariantResult | null
+): VariantResult | null {
+  if (!alignment) return null;
+  if (activeVariantDispatcher) {
+    activeVariantDispatcher(alignment, samples, settings);
+    return currentVariantResult;
+  }
+  return callVariants(alignment, samples, settings);
+}
+
 export const useAnalysisStore = create<AnalysisState>((set, get) => ({
-  globalPloidy: null,
+  sessionId: `sess_${Date.now()}`,
+  activeRequestId: 0,
+  sourceMode: 'none',
+  activeDatasetLabel: '',
+  dbRootName: null,
+  dbDatasets: [],
+  activeDatasetId: null,
+  rawFastaText: null,
+  recoveryBanner: null,
+
+  fastaEntries: [],
+  selectedFastaId: null,
+  globalPloidy: 2,
   cores: {},
   alignment: null,
-  refRecords: [],
-  selectedRefIdx: 0,
   fastaText: null,
   fastaName: null,
   samples: [],
+
   settings: {
     detectMixed: true,
     mafMode: 'auto',
@@ -86,22 +216,60 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
   progressText: '',
   errors: [],
 
+  setSourceMode: (sourceMode, datasetLabel = '') =>
+    set({ sourceMode, activeDatasetLabel: datasetLabel }),
+
+  setDatabaseCatalog: (dbRootName, dbDatasets, activeId = null) =>
+    set({ dbRootName, dbDatasets, activeDatasetId: activeId }),
+
+  setActiveDatasetId: (activeDatasetId, label) =>
+    set((state) => ({
+      activeDatasetId,
+      activeDatasetLabel: label !== undefined ? label : state.activeDatasetLabel,
+    })),
+
+  setRawFastaText: (rawFastaText) => set({ rawFastaText }),
+
+  setRecoveryBanner: (recoveryBanner) => set({ recoveryBanner }),
+
   setGlobalPloidy: (p) =>
     set((state) => {
       const updatedSamples = state.samples.map((s) => ({ ...s, ploidy: p }));
-      const variantResult = state.alignment
-        ? callVariants(state.alignment, updatedSamples, state.settings)
-        : null;
+      const variantResult = dispatchOrComputeVariants(
+        state.alignment,
+        updatedSamples,
+        state.settings,
+        state.variantResult
+      );
       return { globalPloidy: p, samples: updatedSamples, variantResult };
     }),
 
   setProcessing: (flag, text = '') => set({ isProcessing: flag, progressText: text }),
 
-  setIngestionResult: (cores, alignment, samples, errors) => {
-    const settings = get().settings;
-    const variantResult = callVariants(alignment, samples, settings);
+  nextRequestId: () => {
+    const next = get().activeRequestId + 1;
+    set({ activeRequestId: next });
+    return next;
+  },
+
+  setIngestionResult: (
+    incomingCores,
+    isDeltaCores,
+    alignment,
+    samples,
+    errors,
+    precomputedVariants
+  ) => {
+    const state = get();
+    const mergedCores = isDeltaCores
+      ? { ...state.cores, ...incomingCores }
+      : incomingCores;
+    const variantResult =
+      precomputedVariants !== undefined
+        ? precomputedVariants
+        : callVariants(alignment, samples, state.settings);
     set({
-      cores,
+      cores: mergedCores,
       alignment,
       samples,
       variantResult,
@@ -111,23 +279,124 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     });
   },
 
+  setVariantResultOnly: (variantResult) =>
+    set({
+      variantResult,
+      isProcessing: false,
+      progressText: '',
+    }),
+
   setFasta: (text, name) => set({ fastaText: text, fastaName: name }),
+
+  setFastaCatalog: (entries, selectedId, fileName) => {
+    const chosen = selectedId
+      ? entries.find((e) => e.id === selectedId) || entries[0] || null
+      : null;
+    set({
+      fastaEntries: entries,
+      selectedFastaId: chosen ? chosen.id : null,
+      fastaName: fileName,
+      fastaText: chosen ? `>${chosen.name}\n${chosen.seq}\n` : null,
+    });
+  },
+
+  selectFastaEntryById: (id) => {
+    const state = get();
+    if (!id) {
+      set({ selectedFastaId: null, fastaText: null });
+      return { fastaText: null, fastaName: null };
+    }
+    const found = state.fastaEntries.find((e) => e.id === id);
+    if (!found) {
+      set({ selectedFastaId: null, fastaText: null });
+      return { fastaText: null, fastaName: null };
+    }
+    const nextText = `>${found.name}\n${found.seq}\n`;
+    const nextName = state.fastaName || `${found.name}.fa`;
+    set({ selectedFastaId: found.id, fastaText: nextText });
+    return { fastaText: nextText, fastaName: nextName };
+  },
+
+  removeSamplesByIds: (ids) => {
+    const idSet = new Set(ids);
+    const state = get();
+    const nextCores: Record<string, Ab1Core> = {};
+    for (const [k, v] of Object.entries(state.cores)) {
+      if (!idSet.has(k)) nextCores[k] = v;
+    }
+    const nextSamples = state.samples.filter((s) => !idSet.has(s.id));
+    if (nextSamples.length === 0) {
+      set({
+        cores: {},
+        samples: [],
+        alignment: null,
+        variantResult: null,
+        primerHits: [],
+      });
+    } else {
+      set({
+        cores: nextCores,
+        samples: nextSamples,
+      });
+    }
+    return nextCores;
+  },
+
+  clearAllSamples: () =>
+    set({
+      cores: {},
+      samples: [],
+      alignment: null,
+      variantResult: null,
+      primerHits: [],
+    }),
+
+  resetSession: () =>
+    set({
+      sessionId: `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      activeRequestId: get().activeRequestId + 1,
+      sourceMode: 'none',
+      activeDatasetLabel: '',
+      dbRootName: null,
+      dbDatasets: [],
+      activeDatasetId: null,
+      rawFastaText: null,
+      recoveryBanner: null,
+      cores: {},
+      alignment: null,
+      fastaEntries: [],
+      selectedFastaId: null,
+      fastaText: null,
+      fastaName: null,
+      samples: [],
+      variantResult: null,
+      primerHits: [],
+      isProcessing: false,
+      progressText: '',
+      errors: [],
+    }),
 
   updateAnalysisSettings: (partial) =>
     set((state) => {
       const nextSettings = { ...state.settings, ...partial };
-      const variantResult = state.alignment
-        ? callVariants(state.alignment, state.samples, nextSettings)
-        : null;
+      const variantResult = dispatchOrComputeVariants(
+        state.alignment,
+        state.samples,
+        nextSettings,
+        state.variantResult
+      );
       return { settings: nextSettings, variantResult };
     }),
 
   updateSampleBio: (id, partial) =>
     set((state) => {
       const nextSamples = state.samples.map((s) => (s.id === id ? { ...s, ...partial } : s));
-      const variantResult = state.alignment
-        ? callVariants(state.alignment, nextSamples, state.settings)
-        : null;
+      const variantResult = dispatchOrComputeVariants(
+        state.alignment,
+        nextSamples,
+        state.settings,
+        state.variantResult
+      );
       return { samples: nextSamples, variantResult };
     }),
 
@@ -160,10 +429,15 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
       return { samples: nextSamples, variantResult };
     }),
 
-  // Display-only mutations: ZERO variant recomputation!
   reorderSamples: (fromIndex, toIndex) =>
     set((state) => {
-      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || fromIndex >= state.samples.length || toIndex >= state.samples.length) {
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= state.samples.length ||
+        toIndex >= state.samples.length
+      ) {
         return state;
       }
       const next = [...state.samples];
@@ -171,6 +445,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
       next.splice(toIndex, 0, moved);
       return { samples: next };
     }),
+
   updateSampleDisplayOnly: (id, partial) =>
     set((state) => ({
       samples: state.samples.map((s) => (s.id === id ? { ...s, ...partial } : s)),
@@ -247,7 +522,6 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
         return sum;
       };
 
-      // Greedy nearest-neighbor ordering
       const ordered: SampleMeta[] = [visible[0]];
       const remaining = visible.slice(1);
       while (remaining.length > 0) {
@@ -320,7 +594,6 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     const variantResult = get().variantResult;
     if (!alignment) return 0;
 
-    // 有 Reference FASTA 時搜尋 refSeq，否則搜尋 aligned reads 的共識序列
     const targetSeq =
       alignment.hasRef && alignment.refSeq && alignment.refSeq.length > 0
         ? alignment.refSeq

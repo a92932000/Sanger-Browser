@@ -20,20 +20,16 @@ import { create } from 'zustand';
 import { DisplaySettings } from '../types/sanger';
 
 export type ActiveTab =
-  | 'samples'
   | 'chromatogram'
   | 'sites'
   | 'heatmap'
-  | 'variants'
-  | 'alignment'
-  | 'help';
+  | 'samples'
+  | 'setting';
 
 interface DisplayState extends DisplaySettings {
   activeTab: ActiveTab;
-  sidebarOpen: boolean;
 
   setActiveTab: (tab: ActiveTab) => void;
-  toggleSidebar: () => void;
   setViewport: (center: number, span?: number) => void;
   panBy: (deltaBases: number, minCoord: number, maxCoord: number) => void;
   zoomBy: (factor: number) => void;
@@ -42,7 +38,6 @@ interface DisplayState extends DisplaySettings {
 
 export const useDisplayStore = create<DisplayState>((set) => ({
   activeTab: 'samples',
-  sidebarOpen: true,
   center: 50,
   span: 35,
 
@@ -84,7 +79,6 @@ export const useDisplayStore = create<DisplayState>((set) => ({
   showAnnot: true,
 
   setActiveTab: (activeTab) => set({ activeTab }),
-  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
   setViewport: (center, span) =>
     set((s) => ({
       center: Math.round(center),
