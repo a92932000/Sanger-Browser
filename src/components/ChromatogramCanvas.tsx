@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
-import { BASE_COL, VAR_COL, VariantType } from '../types/sanger';
+import { BASE_COL, VAR_COL, VariantType, isMapped } from '../types/sanger';
 import { getReadWarp, getTraceWindow } from '../utils/traceWarp';
 import { VectorDrawContext } from '../utils/vectorCanvas';
 import {
@@ -497,7 +497,7 @@ export const ChromatogramCanvas: React.FC = () => {
           const c = warp.x[bIdx];
           if (c >= lo - 0.5 && c <= hi + 0.5) {
             const b = rd.p1[bIdx];
-            const isIns = rd.coord[bIdx] === null || rd.coord[bIdx] === undefined || !Number.isFinite(rd.coord[bIdx]);
+            const isIns = !isMapped(rd.coord[bIdx]);
             ctx.fillStyle = BASE_COL[b] || '#333333';
             ctx.font = `${isIns ? 'italic ' : ''}${basePx}px sans-serif`;
             ctx.textAlign = 'center';
@@ -624,14 +624,9 @@ export const ChromatogramCanvas: React.FC = () => {
     const bIdx = warp.x && warp.x.length > 0 ? findNearestIndex(warp.x, hoverCoord) : -1;
     const hasCloseBase = bIdx >= 0 && Math.abs(warp.x[bIdx] - hoverCoord) <= 1.2;
     const sampleBase = hasCloseBase ? rd.p1[bIdx] || '-' : '-';
-    const isInsertion =
-      hasCloseBase &&
-      (rd.coord[bIdx] === null ||
-        rd.coord[bIdx] === undefined ||
-        !Number.isFinite(rd.coord[bIdx]) ||
-        rd.coord[bIdx] < 0);
+    const isInsertion = hasCloseBase && !isMapped(rd.coord[bIdx]);
 
-    const qualArr = (rd as any).qual ?? (rd as any).q1 ?? (rd as any).phred;
+    const qualArr = rd.qual;
     const rawPhred = hasCloseBase && qualArr ? Number(qualArr[bIdx]) : NaN;
     const phred = Number.isFinite(rawPhred) ? rawPhred : null;
 

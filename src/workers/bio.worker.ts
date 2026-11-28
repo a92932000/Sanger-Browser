@@ -1,4 +1,4 @@
-import { parseAb1Buffer } from '../core/abifParser';
+import { parseTraceBuffer as parseAb1Buffer } from '../core/traceFile';
 import { alignAllReads, parseFastaReference } from '../core/aligner';
 import { callVariants, estimatePloidyForRead } from '../core/variantCaller';
 import { Ab1Core, AlignmentBundle, AnalysisSettings, SampleMeta } from '../types/sanger';

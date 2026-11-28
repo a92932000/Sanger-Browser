@@ -1,6 +1,12 @@
 export type BaseChar = 'A' | 'C' | 'G' | 'T' | 'N' | '-';
 export type VariantType = 'SNP' | 'DEL' | 'INS' | 'MIX';
 
+/** Sentinel for "this base has no reference/consensus coordinate" (i.e. an insertion).
+ *  Deliberately far outside any real coordinate so it can never collide with -1/0/negative positions. */
+export const NO_COORD = -2147483648;
+export const isMapped = (c: number | null | undefined): c is number =>
+  c !== null && c !== undefined && c !== NO_COORD && Number.isFinite(c);
+
 export const BASES: ('A' | 'C' | 'G' | 'T')[] = ['A', 'C', 'G', 'T'];
 
 export const BASE_COL: Record<string, string> = {
@@ -55,13 +61,15 @@ export interface Ab1Core {
   };
   s1: Float32Array;
   s1med: number;
+  /** Per-base Phred quality (ABIF PCON / SCF prob of called base); undefined if the file has none */
+  qual?: Uint8Array;
 }
 
 export interface AlignedRead extends Ab1Core {
   ok: boolean;
   why?: string;
   flipped: boolean;
-  /** 1-based global coordinate per base index (-1 if unmapped) */
+  /** 1-based global coordinate per base index (NO_COORD if the base is an insertion / unmapped) */
   coord: Int32Array;
   ident: number;
   ncol: number;
@@ -99,6 +107,8 @@ export interface AnalysisSettings {
   trim3: number;  // default 30
   minFrac: number; // default 0.1
   detectIndel: boolean;
+  /** Inserted bases with Phred below this are ignored (default 20; only applies when the file has quality values) */
+  minInsQual?: number;
 }
 
 export interface SiteFilter {

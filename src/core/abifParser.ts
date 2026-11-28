@@ -22,7 +22,7 @@ export function medianOfArray(arr: ArrayLike<number>): number {
   return valid.length % 2 === 0 ? (valid[mid - 1] + valid[mid]) / 2 : valid[mid];
 }
 
-export function parseAb1Buffer(
+export function parseAbifBuffer(
   buffer: ArrayBuffer,
   id: string,
   fileName: string
@@ -110,11 +110,13 @@ export function parseAb1Buffer(
     return res;
   };
 
-  let p1 = readBaseString('PBAS_1');
-  if (p1.length === 0) p1 = readBaseString('PBAS_2');
-  let p2 = readBaseString('PBAS_2');
+  // Keep PBAS / PLOC / PCON from the SAME record set (1 = original calls, 2 = edited calls),
+  // otherwise base calls and peak positions can be mismatched.
+  const baseSet = entries.has('PBAS_1') ? 1 : 2;
+  let p1 = readBaseString(`PBAS_${baseSet}`);
+  let p2 = readBaseString(`PBAS_${baseSet === 1 ? 2 : 1}`);
 
-  const plocEntry = entries.get('PLOC_1') || entries.get('PLOC_2');
+  const plocEntry = entries.get(`PLOC_${baseSet}`) || entries.get('PLOC_1') || entries.get('PLOC_2');
   if (!plocEntry) throw new Error('Missing peak location tag (PLOC)');
 
   const rawPk = new Float64Array(plocEntry.numElements);
@@ -122,10 +124,20 @@ export function parseAb1Buffer(
     rawPk[k] = view.getInt16(plocEntry.dataOffset + k * 2, false);
   }
 
+  const pconEntry = entries.get(`PCON_${baseSet}`) || entries.get('PCON_1') || entries.get('PCON_2');
+  let qualRaw: Uint8Array | undefined;
+  if (pconEntry && pconEntry.numElements > 0) {
+    qualRaw = new Uint8Array(pconEntry.numElements);
+    for (let k = 0; k < pconEntry.numElements; k++) {
+      qualRaw[k] = view.getUint8(pconEntry.dataOffset + k);
+    }
+  }
+
   const n = Math.min(p1.length, rawPk.length);
   if (n < 20) throw new Error(`Too few base calls (${n})`);
 
   p1 = p1.slice(0, n);
+  const qual = qualRaw && qualRaw.length >= n ? qualRaw.slice(0, n) : undefined;
   p2 = p2.length >= n ? p2.slice(0, n) : [...p2, ...Array(n - p2.length).fill('N')];
 
   const peakPos = new Float64Array(n);
@@ -154,6 +166,7 @@ export function parseAb1Buffer(
     sig,
     s1,
     s1med,
+    qual,
   };
 }
 
@@ -162,6 +175,13 @@ export function parseAb1Buffer(
  * Searches for true local maxima (tr[i] >= tr[i-1] && tr[i] >= tr[i+1])
  * independently within each dye channel's +/- 0.5 base-cell window.
  */
+/**
+ * When a channel has no true local maximum inside a base's window, its value at the window centre
+ * is just the tail/shoulder of a neighbouring peak. Counting it inflates the "secondary" signal
+ * (false SNP/MIX calls next to closely spaced peaks). 'tail' keeps the legacy behaviour.
+ */
+export const peakSignalConfig = { noMaxFallback: 'zero' as 'zero' | 'tail' };
+
 export function computeOwnPeakSignal(
   trace: { A: Float32Array; C: Float32Array; G: Float32Array; T: Float32Array },
   peakPos: Float64Array
@@ -207,12 +227,15 @@ export function computeOwnPeakSignal(
 
       if (foundLocalMax) {
         sigArr[i] = Math.max(0, bestLocalMax);
-      } else {
+      } else if (peakSignalConfig.noMaxFallback === 'tail') {
         const safeCenter = Math.max(0, Math.min(nt - 1, centerIdx));
         sigArr[i] = Math.max(0, tr[safeCenter]);
+      } else {
+        sigArr[i] = 0;
       }
     }
   }
 
   return out;
 }
+

@@ -4,3 +4,4 @@ dist/
 *.local
 demo_file/
 tmp_inspect/
+tests/data/*.ab1

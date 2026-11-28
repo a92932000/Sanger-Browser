@@ -1,4 +1,4 @@
-import { AlignedRead } from '../types/sanger';
+import { AlignedRead, isMapped } from '../types/sanger';
 
 export interface WarpTable {
   ct: Float64Array; // 每個 trace sample 對應的基因體座標
@@ -26,7 +26,7 @@ export function getReadWarp(rd: AlignedRead): WarpTable {
   for (let i = 0; i < n; i++) {
     const c = rd.coord[i];
     const pk = rd.peakPos[i];
-    if (c !== null && c !== undefined && Number.isFinite(c) && Number.isFinite(pk)) {
+    if (isMapped(c) && Number.isFinite(pk)) {
       if (pk > lastPk && c > lastCoord) {
         ax.push(pk);
         ay.push(c);

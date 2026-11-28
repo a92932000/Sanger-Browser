@@ -82,20 +82,15 @@ export async function deduplicateIncomingFiles(
     let isDuplicateContent = false;
     let computedHash = '';
 
-    // Tier 2 & Tier 3: Check name + size; only run full SHA-256 when name AND size match
-    if (sameNameRecords.length > 0) {
-      const sizeMatches = sameNameRecords.filter(
-        (rec) => rec.size === undefined || rec.size === f.size
-      );
-      if (sizeMatches.length > 0) {
-        const buf = await f.arrayBuffer();
-        computedHash = await computeFullFileSha256(buf);
-        for (const rec of sizeMatches) {
-          if (rec.hash && rec.hash === computedHash) {
-            isDuplicateContent = true;
-            break;
-          }
-        }
+    // Tier 2 & 3: same name AND same size, then confirm by full SHA-256.
+    // Hash is always computed for accepted files so later re-adds can be matched by content.
+    // If the existing sample has no stored hash (older sessions), name+size equality is accepted.
+    const sizeMatches = sameNameRecords.filter((rec) => rec.size === undefined || rec.size === f.size);
+    computedHash = await computeFullFileSha256(await f.arrayBuffer());
+    for (const rec of sizeMatches) {
+      if (rec.hash ? rec.hash === computedHash : rec.size !== undefined) {
+        isDuplicateContent = true;
+        break;
       }
     }
 

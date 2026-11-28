@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
-import { VAR_COL } from '../types/sanger';
+import { VAR_COL, isMapped } from '../types/sanger';
 
 const VAR_DARK: Record<string, string> = {
   SNP: '#C99A00',
@@ -94,8 +94,15 @@ export const OverviewBar: React.FC = () => {
     active.forEach((sample, idx) => {
       const rd = alignment.reads[sample.id];
       if (!rd || !rd.ok || rd.coord.length === 0) return;
-      const rMin = rd.coord[0];
-      const rMax = rd.coord[rd.coord.length - 1];
+      let rMin = Infinity;
+      let rMax = -Infinity;
+      for (let i = 0; i < rd.coord.length; i++) {
+        const c = rd.coord[i];
+        if (!isMapped(c)) continue;
+        if (c < rMin) rMin = c;
+        if (c > rMax) rMax = c;
+      }
+      if (!Number.isFinite(rMin)) return;
       const x1 = coordToX(rMin - 0.5);
       const x2 = coordToX(rMax + 0.5);
       const y = topPad + idx * rowH + 1;

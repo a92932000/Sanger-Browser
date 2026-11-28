@@ -1,4 +1,4 @@
-import { Ab1Core, AlignedRead, AlignmentBundle, BaseChar } from '../types/sanger';
+import { Ab1Core, AlignedRead, AlignmentBundle, BaseChar, NO_COORD } from '../types/sanger';
 
 const COMP_MAP: Record<string, BaseChar> = {
   A: 'T',
@@ -59,6 +59,7 @@ export function orientCore(core: Ab1Core, flip: boolean): Ab1Core {
       T: reverseFloat32(core.sig.A),
     },
     s1: reverseFloat32(core.s1),
+    qual: core.qual ? core.qual.slice().reverse() : undefined,
   };
 }
 
@@ -79,9 +80,12 @@ export function selectAutoRef(cores: Record<string, Ab1Core>): string {
   return bestId;
 }
 
+/** Subjects longer than this are first narrowed to a k-mer-seeded window before Smith-Waterman. */
+const WINDOW_MIN_SUBJECT = 4000;
+
 function locateWindow(query: BaseChar[], subject: BaseChar[]): { start: number; end: number } {
   const k = 11;
-  if (subject.length <= 20000 || query.length < k) {
+  if (subject.length <= WINDOW_MIN_SUBJECT || query.length < k) {
     return { start: 0, end: subject.length };
   }
   const kmerMap = new Map<string, number[]>();
@@ -120,10 +124,18 @@ interface LocalAlignHit {
   score: number;
   ident: number;
   ncol: number;
-  /** queryIndex -> subjectIndex (0-based, -1 if unmapped / inserted) */
+  /** queryIndex -> subjectIndex (0-based in the full subject; NO_COORD if the base is an insertion) */
   map: Int32Array;
 }
 
+/**
+ * Local alignment with affine gaps (Gotoh). Scores use rolling rows (O(n) memory); only a 1-byte
+ * traceback cell per (i,j) is stored. Traceback tracks the H/E/F state so multi-base gaps stay
+ * contiguous (the previous version re-read the H direction after every gap step).
+ *
+ * trace byte: bits0-1 = H source (0 stop, 1 diag, 2 F/insertion-in-query, 3 E/deletion-in-query)
+ *             bit2 = E extended from E (else opened from H); bit3 = F extended from F.
+ */
 function smithWatermanLocal(query: BaseChar[], subject: BaseChar[], subOffset: number): LocalAlignHit {
   const m = query.length;
   const n = subject.length;
@@ -131,35 +143,54 @@ function smithWatermanLocal(query: BaseChar[], subject: BaseChar[], subOffset: n
   const MISMATCH = -3;
   const GAP_OPEN = -8;
   const GAP_EXT = -3;
+  const NEG = -1_000_000;
 
-  const size = (m + 1) * (n + 1);
-  const H = new Int32Array(size);
-  const E = new Int32Array(size);
-  const F = new Int32Array(size);
-  const trace = new Uint8Array(size);
+  const width = n + 1;
+  const trace = new Uint8Array((m + 1) * width);
+
+  let Hprev = new Int32Array(width);
+  let Hcur = new Int32Array(width);
+  let Fprev = new Int32Array(width).fill(NEG);
+  let Fcur = new Int32Array(width).fill(NEG);
 
   let maxScore = 0;
   let maxI = 0;
   let maxJ = 0;
 
-  const width = n + 1;
-
   for (let i = 1; i <= m; i++) {
     const qb = query[i - 1];
     const rowOff = i * width;
-    const prevRowOff = (i - 1) * width;
-
+    Hcur[0] = 0;
+    Fcur[0] = NEG;
+    let E = NEG;
     for (let j = 1; j <= n; j++) {
       const sb = subject[j - 1];
-      const idx = rowOff + j;
 
-      const eVal = Math.max(H[idx - 1] + GAP_OPEN + GAP_EXT, E[idx - 1] + GAP_EXT);
-      const fVal = Math.max(H[prevRowOff + j] + GAP_OPEN + GAP_EXT, F[prevRowOff + j] + GAP_EXT);
-      E[idx] = eVal;
-      F[idx] = fVal;
+      // E: gap consuming subject (deletion in query)
+      const eOpen = Hcur[j - 1] + GAP_OPEN + GAP_EXT;
+      const eExt = E + GAP_EXT;
+      let tb = 0;
+      if (eExt > eOpen) {
+        E = eExt;
+        tb |= 4;
+      } else {
+        E = eOpen;
+      }
+
+      // F: gap consuming query (insertion in query)
+      const fOpen = Hprev[j] + GAP_OPEN + GAP_EXT;
+      const fExt = Fprev[j] + GAP_EXT;
+      let F: number;
+      if (fExt > fOpen) {
+        F = fExt;
+        tb |= 8;
+      } else {
+        F = fOpen;
+      }
+      Fcur[j] = F;
 
       const subScore = qb === 'N' || sb === 'N' ? 0 : qb === sb ? MATCH : MISMATCH;
-      const diag = H[prevRowOff + j - 1] + subScore;
+      const diag = Hprev[j - 1] + subScore;
 
       let best = 0;
       let dir = 0;
@@ -167,17 +198,16 @@ function smithWatermanLocal(query: BaseChar[], subject: BaseChar[], subOffset: n
         best = diag;
         dir = 1;
       }
-      if (fVal > best) {
-        best = fVal;
+      if (F > best) {
+        best = F;
         dir = 2;
       }
-      if (eVal > best) {
-        best = eVal;
+      if (E > best) {
+        best = E;
         dir = 3;
       }
-
-      H[idx] = best;
-      trace[idx] = dir;
+      Hcur[j] = best;
+      trace[rowOff + j] = tb | dir;
 
       if (best > maxScore) {
         maxScore = best;
@@ -185,47 +215,51 @@ function smithWatermanLocal(query: BaseChar[], subject: BaseChar[], subOffset: n
         maxJ = j;
       }
     }
+    const tH = Hprev; Hprev = Hcur; Hcur = tH;
+    const tF = Fprev; Fprev = Fcur; Fcur = tF;
   }
 
-  const map = new Int32Array(m).fill(-1);
+  const map = new Int32Array(m).fill(NO_COORD);
   let i = maxI;
   let j = maxJ;
   let matches = 0;
   let alignedCols = 0;
+  let state = 0; // 0 = H, 2 = F (insertion in query), 3 = E (deletion in query)
 
   while (i > 0 && j > 0) {
-    const idx = i * width + j;
-    const dir = trace[idx];
-    if (dir === 0 || H[idx] <= 0) break;
-
-    if (dir === 1) {
-      map[i - 1] = subOffset + (j - 1);
-      alignedCols++;
-      if (query[i - 1] === subject[j - 1] && query[i - 1] !== 'N') {
-        matches++;
+    const cell = trace[i * width + j];
+    if (state === 0) {
+      const dir = cell & 3;
+      if (dir === 0) break;
+      if (dir === 1) {
+        map[i - 1] = subOffset + (j - 1);
+        alignedCols++;
+        if (query[i - 1] === subject[j - 1] && query[i - 1] !== 'N') matches++;
+        i--;
+        j--;
+      } else {
+        state = dir;
       }
+    } else if (state === 2) {
+      // query base i-1 is an insertion: stays NO_COORD
+      const ext = (cell & 8) !== 0;
       i--;
-      j--;
-    } else if (dir === 2) {
-      // Gap in subject = insertion in query; keep map[i-1] = -1 so caller detects INS!
-      i--;
+      if (!ext) state = 0;
     } else {
+      const ext = (cell & 4) !== 0;
       j--;
+      if (!ext) state = 0;
     }
   }
 
-  // Extrapolate leading/trailing bases outside the local alignment block
-  const firstIdx = map.findIndex((v) => v !== -1);
+  // Extrapolate leading/trailing bases outside the local alignment block (collinear overhang).
+  const firstIdx = map.findIndex((v) => v !== NO_COORD);
   if (firstIdx > 0) {
-    for (let k = firstIdx - 1; k >= 0; k--) {
-      map[k] = map[k + 1] - 1;
-    }
+    for (let k = firstIdx - 1; k >= 0; k--) map[k] = map[k + 1] - 1;
   }
   for (let k = m - 1; k >= 0; k--) {
-    if (map[k] !== -1) {
-      for (let r = k + 1; r < m; r++) {
-        map[r] = map[r - 1] + 1;
-      }
+    if (map[k] !== NO_COORD) {
+      for (let r = k + 1; r < m; r++) map[r] = map[r - 1] + 1;
       break;
     }
   }
@@ -272,8 +306,8 @@ function tryPlaceRead(
 
   const coord = new Int32Array(bestCore.p1.length);
   for (let i = 0; i < coord.length; i++) {
-    // Keep -1 as -1 for internal insertions, otherwise 1-based coordinate
-    coord[i] = bestHit.map[i] === -1 ? -1 : bestHit.map[i] + 1 + coordOffset;
+    // Insertions keep the NO_COORD sentinel, everything else is a 1-based coordinate
+    coord[i] = bestHit.map[i] === NO_COORD ? NO_COORD : bestHit.map[i] + 1 + coordOffset;
   }
 
   return {
@@ -426,7 +460,7 @@ export function alignAllReads(
       const n = placed.oriented.p1.length;
       for (let k = extTrim; k < n - extTrim; k++) {
         const c = placed.coord[k];
-        if (c === -1) continue;
+        if (c === NO_COORD) continue;
         const b = placed.oriented.p1[k];
         if (b === 'N' || b === '-') continue;
 
@@ -466,12 +500,23 @@ export function alignAllReads(
     };
   }
 
+  // Re-base the consensus axis so the leftmost consensus column is coordinate 1
+  // (left-extension otherwise leaves 0 / negative coordinates).
+  if (off !== 0) {
+    for (const rd of Object.values(reads)) {
+      if (!rd.ok) continue;
+      for (let i = 0; i < rd.coord.length; i++) {
+        if (rd.coord[i] !== NO_COORD) rd.coord[i] -= off;
+      }
+    }
+  }
+
   return {
     reads,
     refId: anchorId,
     hasRef: false,
     chrom: null,
     refSeq: cons,
-    refStart: off + 1,
+    refStart: 1,
   };
 }

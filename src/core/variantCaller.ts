@@ -5,6 +5,7 @@ import {
   BASES,
   BaseChar,
   IndelEvent,
+  NO_COORD,
   SampleMeta,
   VariantResult,
   VariantSite,
@@ -32,7 +33,7 @@ export function estimatePloidyForRead(
 
   const validIdx: number[] = [];
   for (let i = i1; i <= i2; i++) {
-    if (rd.coord[i] !== -1) validIdx.push(i);
+    if (rd.coord[i] !== NO_COORD) validIdx.push(i);
   }
   if (validIdx.length < 30) return null;
 
@@ -380,7 +381,7 @@ export function callVariants(
     const { i1, i2 } = validRanges[r];
     for (let i = i1; i <= i2; i++) {
       const c = rd.coord[i];
-      if (c !== -1) {
+      if (c !== NO_COORD) {
         if (c < cmin) cmin = c;
         if (c > cmax) cmax = c;
       }
@@ -415,9 +416,11 @@ export function callVariants(
 
     for (let i = i1; i <= i2; i++) {
       const c = rd.coord[i];
-      if (c === -1) {
+      if (c === NO_COORD) {
         // Insertion relative to reference/consensus -> mark right after lastValidCol
-        if (lastValidCol >= 0 && lastValidCol < L) {
+        // Low-Phred inserted bases (typically homopolymer slippage at noisy ends) are ignored.
+        const insQ = rd.qual ? rd.qual[i] : Infinity;
+        if (lastValidCol >= 0 && lastValidCol < L && insQ >= (settings.minInsQual ?? 20)) {
           INS[r][lastValidCol] = 1;
         }
         continue;
@@ -510,7 +513,9 @@ export function callVariants(
         major[j] = bestB;
       }
 
-      if (bundle.refSeq) {
+      // Only a user-supplied reference overrides the vote. In anchor-free mode the "consensus"
+      // must be the per-column majority, not the first-come anchor/extension bases.
+      if (bundle.hasRef && bundle.refSeq) {
         const p = cmin + j - bundle.refStart;
         if (p >= 0 && p < bundle.refSeq.length) {
           const rb = bundle.refSeq[p];
@@ -725,8 +730,9 @@ export function callVariants(
 
     if (!isDiff && !isMulti && !isIns) continue;
 
-    // Kinds of variation at site j
-    const kinds = new Set<string>();
+    // Variant TYPES present at this site (SNP / DEL / INS). MIX = more than one TYPE
+    // (SNP+DEL, SNP+INS, INS+DEL). Several different substituted bases are still just SNP.
+    const types = new Set<VariantType>();
     const nonRefAlleles: string[] = [];
     const callSummaryParts: string[] = [];
 
@@ -735,18 +741,18 @@ export function callVariants(
       if (c > 0) {
         callSummaryParts.push(`${a}:${c}`);
         if (a !== maj) {
-          kinds.add(a);
           nonRefAlleles.push(a);
+          types.add(a === '-' ? 'DEL' : 'SNP');
         }
       }
     }
-    if (nMulti > 0) kinds.add(altPerCol[j]);
-    if (anyIns) kinds.add('ins');
+    if (nMulti > 0) types.add('SNP'); // secondary peak = base substitution signal
+    if (anyIns) types.add('INS');
 
     let siteType: VariantType = 'SNP';
-    if (kinds.size >= 2) siteType = 'MIX';
-    else if (kinds.has('-')) siteType = 'DEL';
-    else if (kinds.has('ins')) siteType = 'INS';
+    if (types.size >= 2) siteType = 'MIX';
+    else if (types.has('DEL')) siteType = 'DEL';
+    else if (types.has('INS')) siteType = 'INS';
 
     let altStr = nonRefAlleles.length > 0 ? nonRefAlleles.join('/') : '.';
     if (altStr === '.' && nMulti > 0) {
@@ -805,31 +811,51 @@ export function callVariants(
     }
   }
 
-  // Append putative partial indel events (grouped by shift k and ~4bp breakpoint window)
+  // Append putative partial indel events. Events from different samples belong to the same
+  // locus when they have the same |shift| and breakpoints within 12 bp (chain-linked); the sign can
+  // legitimately differ between samples (it depends on which allele is the major one).
   if (events.length > 0) {
-    const evGroups = new Map<string, IndelEvent[]>();
-    for (const ev of events) {
-      const key = `${ev.k}_${Math.round(ev.bp / 4)}`;
-      const list = evGroups.get(key);
-      if (list) list.push(ev);
-      else evGroups.set(key, [ev]);
+    const sorted = [...events].sort((x, y) => Math.abs(x.k) - Math.abs(y.k) || x.bp - y.bp);
+    const evGroups: IndelEvent[][] = [];
+    for (const ev of sorted) {
+      const last = evGroups[evGroups.length - 1];
+      const lastEv = last ? last[last.length - 1] : null;
+      if (lastEv && Math.abs(lastEv.k) === Math.abs(ev.k) && ev.bp - lastEv.bp <= 12) last.push(ev);
+      else evGroups.push([ev]);
     }
 
-    for (const grp of evGroups.values()) {
-      const k = grp[0].k;
+    for (const grp of evGroups) {
       const bp = Math.min(...grp.map((e) => e.bp));
-      const maj = sm.major[bp - cmin];
+      const size = Math.abs(grp[0].k);
+      const nDel = grp.filter((e) => e.k > 0).length;
+      const evType: VariantType = nDel * 2 >= grp.length ? 'DEL' : 'INS';
+      const evAlt = `${evType === 'DEL' ? 'del' : 'ins'} ${size}bp?`;
       const medFrac = medianOfArray(grp.map((e) => e.frac));
+      const summary = grp.map((e) => `${e.sampleName}:~${Math.round(e.frac * 100)}%`).join(' ');
+
+      // Merge into a site already reported at (or next to) this breakpoint instead of listing twice
+      const existing = mergedSites.find((x) => Math.abs(x.pos - bp) <= 1);
+      if (existing) {
+        existing.type = existing.type === evType ? evType : 'MIX';
+        if (!existing.alt.includes(evAlt.replace('?', ''))) existing.alt = `${existing.alt}/${evAlt}`;
+        existing.readsCount = Math.max(existing.readsCount, grp.length);
+        existing.differCount = Math.max(existing.differCount, grp.length);
+        existing.callsSummary = `${existing.callsSummary} ${summary}`.trim();
+        existing.maxRatio = Math.max(existing.maxRatio, Math.round(medFrac * 1000) / 10);
+        continue;
+      }
+
+      const maj = sm.major[bp - cmin];
       mergedSites.push({
         pos: bp,
         ref: maj || '.',
-        alt: `${k > 0 ? 'del' : 'ins'} ${Math.abs(k)}bp?`,
-        type: k > 0 ? 'DEL' : 'INS',
+        alt: evAlt,
+        type: evType,
         readsCount: grp.length,
         differCount: grp.length,
         multiCount: 0,
         maxRatio: Math.round(medFrac * 1000) / 10,
-        callsSummary: grp.map((e) => `${e.sampleName}:~${Math.round(e.frac * 100)}%`).join(' '),
+        callsSummary: summary,
         ratios: {},
         minorAlleles: {},
         genotypes: {},
