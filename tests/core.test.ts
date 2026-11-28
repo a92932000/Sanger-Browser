@@ -102,3 +102,20 @@ describe('file de-duplication', () => {
     expect(r2.skippedDuplicateCount).toBe(1);
   });
 });
+
+describe('Phred / alignment-evidence handling', () => {
+  it('a real SNP with low Phred (het-like) is still called', () => {
+    const snp = ref.slice(0, 300) + (ref[300] === 'A' ? 'G' : 'A') + ref.slice(301);
+    const mk = (s: string) => parseTraceBuffer(makeAb1(s, {}, { withPcon: true }), 'x', 'x.ab1');
+    const cores = { f: mk(snp.slice(150, 450)), g: mk(snp.slice(160, 460)) } as any;
+    cores.f.qual[150] = 11; cores.g.qual[140] = 12; // low Q exactly at the SNP
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    expect(callVariants(al, ['f', 'g'].map(S), settings).sites.map((s) => s.pos)).toEqual([301]);
+  });
+  it('aligned block is reported and excludes extrapolated overhang', () => {
+    const cores = load({ a: ref.slice(40, 340), b: ref.slice(40, 340) });
+    const al = alignAllReads(cores, parseFastaReference(fa(ref.slice(100, 400))));
+    expect(al.reads.a.alnStart).toBeGreaterThanOrEqual(55); // ~60 bases hang off the reference start
+    expect(al.reads.a.coord[al.reads.a.alnStart]).toBe(1);
+  });
+});

@@ -124,6 +124,9 @@ interface LocalAlignHit {
   score: number;
   ident: number;
   ncol: number;
+  /** first / last query index that is part of the real local alignment (outside = extrapolated) */
+  alnStart: number;
+  alnEnd: number;
   /** queryIndex -> subjectIndex (0-based in the full subject; NO_COORD if the base is an insertion) */
   map: Int32Array;
 }
@@ -224,6 +227,8 @@ function smithWatermanLocal(query: BaseChar[], subject: BaseChar[], subOffset: n
   let j = maxJ;
   let matches = 0;
   let alignedCols = 0;
+  let alnStart = Infinity;
+  let alnEnd = -1;
   let state = 0; // 0 = H, 2 = F (insertion in query), 3 = E (deletion in query)
 
   while (i > 0 && j > 0) {
@@ -234,6 +239,8 @@ function smithWatermanLocal(query: BaseChar[], subject: BaseChar[], subOffset: n
       if (dir === 1) {
         map[i - 1] = subOffset + (j - 1);
         alignedCols++;
+        if (i - 1 < alnStart) alnStart = i - 1;
+        if (i - 1 > alnEnd) alnEnd = i - 1;
         if (query[i - 1] === subject[j - 1] && query[i - 1] !== 'N') matches++;
         i--;
         j--;
@@ -268,6 +275,8 @@ function smithWatermanLocal(query: BaseChar[], subject: BaseChar[], subOffset: n
     score: maxScore,
     ident: alignedCols > 0 ? matches / alignedCols : 0,
     ncol: alignedCols,
+    alnStart: alnEnd < 0 ? 0 : alnStart,
+    alnEnd: alnEnd < 0 ? -1 : alnEnd,
     map,
   };
 }
@@ -278,7 +287,7 @@ function tryPlaceRead(
   coordOffset: number,
   minIdent: number,
   minLen: number
-): { oriented: Ab1Core; coord: Int32Array; ident: number; ncol: number; flipped: boolean } | null {
+): { oriented: Ab1Core; coord: Int32Array; ident: number; ncol: number; flipped: boolean; alnStart: number; alnEnd: number } | null {
   const fwdCore = orientCore(core, false);
   const revCore = orientCore(core, true);
 
@@ -316,6 +325,8 @@ function tryPlaceRead(
     ident: bestHit.ident,
     ncol: bestHit.ncol,
     flipped: useRev,
+    alnStart: bestHit.alnStart,
+    alnEnd: bestHit.alnEnd,
   };
 }
 
@@ -387,6 +398,8 @@ export function alignAllReads(
           coord: new Int32Array(0),
           ident: 0,
           ncol: 0,
+          alnStart: 0,
+          alnEnd: -1,
         };
       } else {
         reads[id] = {
@@ -397,6 +410,8 @@ export function alignAllReads(
           coord: placed.coord,
           ident: placed.ident,
           ncol: placed.ncol,
+          alnStart: placed.alnStart,
+          alnEnd: placed.alnEnd,
         };
       }
       onProgress?.(idx + 1, total);
@@ -426,6 +441,8 @@ export function alignAllReads(
     coord: anchorCoord,
     ident: 1,
     ncol: anchorCore.p1.length,
+    alnStart: 0,
+    alnEnd: anchorCore.p1.length - 1,
   };
 
   let cons = [...anchorCore.p1];
@@ -455,6 +472,8 @@ export function alignAllReads(
         coord: placed.coord,
         ident: placed.ident,
         ncol: placed.ncol,
+        alnStart: placed.alnStart,
+        alnEnd: placed.alnEnd,
       };
 
       const n = placed.oriented.p1.length;
@@ -497,6 +516,8 @@ export function alignAllReads(
       coord: new Int32Array(0),
       ident: 0,
       ncol: 0,
+      alnStart: 0,
+      alnEnd: -1,
     };
   }
 

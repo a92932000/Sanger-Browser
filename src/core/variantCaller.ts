@@ -369,8 +369,12 @@ export function callVariants(
     const rd = bundle.reads[s.id];
     const t5 = rd.flipped ? settings.trim3 : settings.trim5;
     const t3 = rd.flipped ? settings.trim5 : settings.trim3;
-    const i1 = Math.max(0, t5);
-    const i2 = Math.min(rd.p1.length - 1, rd.p1.length - 1 - t3);
+    let i1 = Math.max(0, t5);
+    let i2 = Math.min(rd.p1.length - 1, rd.p1.length - 1 - t3);
+
+    // Bases outside the real local alignment only carry extrapolated coordinates: no alignment evidence.
+    i1 = Math.max(i1, rd.alnStart ?? 0);
+    i2 = Math.min(i2, rd.alnEnd ?? rd.p1.length - 1);
     return { i1, i2 };
   });
 
@@ -419,8 +423,18 @@ export function callVariants(
       if (c === NO_COORD) {
         // Insertion relative to reference/consensus -> mark right after lastValidCol
         // Low-Phred inserted bases (typically homopolymer slippage at noisy ends) are ignored.
+        // An insertion that extends a homopolymer run (>=3 identical bases) is the classic Sanger
+        // length-calling error, so it must be backed by a higher Phred.
+        const prevB = i > 0 ? rd.p1[i - 1] : '';
+        const nextB = i + 1 < rd.p1.length ? rd.p1[i + 1] : '';
+        const nextB2 = i + 2 < rd.p1.length ? rd.p1[i + 2] : '';
+        const prevB2 = i > 1 ? rd.p1[i - 2] : '';
+        const b = rd.p1[i];
+        const homopolymer =
+          (b === prevB && b === prevB2) || (b === nextB && b === nextB2) || (b === prevB && b === nextB);
+        const needQ = Math.max(settings.minInsQual ?? 20, homopolymer ? 30 : 0);
         const insQ = rd.qual ? rd.qual[i] : Infinity;
-        if (lastValidCol >= 0 && lastValidCol < L && insQ >= (settings.minInsQual ?? 20)) {
+        if (lastValidCol >= 0 && lastValidCol < L && insQ >= needQ) {
           INS[r][lastValidCol] = 1;
         }
         continue;

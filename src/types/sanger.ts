@@ -73,6 +73,10 @@ export interface AlignedRead extends Ab1Core {
   coord: Int32Array;
   ident: number;
   ncol: number;
+  /** Base-index range that is part of the real local alignment. Bases outside it have only
+   *  extrapolated (collinear) coordinates, i.e. no alignment evidence. */
+  alnStart: number;
+  alnEnd: number;
 }
 
 export interface AlignmentBundle {
