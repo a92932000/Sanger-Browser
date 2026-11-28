@@ -1,5 +1,6 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
+import { useDisplayStore } from '../store/displayStore';
 import {
   collectFilesFromDirectoryHandle,
   dispatchAb1FilesToStore,
@@ -94,6 +95,22 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
     [dbDatasets, filteredDatasets, selectedDsId]
   );
 
+  useEffect(() => {
+    if (!open) return;
+    if (activeSessionSamples.length === 0) {
+      setStep(1);
+      setChosenSource('local');
+      setAppendToExisting(false);
+      setStagedFiles([]);
+      setStagedRefFile(null);
+      setStagedDirHandle(null);
+      setDbSearch('');
+      setSelectedDsId('');
+      setBusyMsg('');
+      setErrMsg('');
+    }
+  }, [open, activeSessionSamples.length]);
+
   if (!open) return null;
 
   const hasExistingSession = activeSessionSamples.length > 0;
@@ -169,9 +186,12 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
           setStagedRefFile(preferredRef);
         }
       } catch (e: any) {
-        if (e?.name !== 'AbortError') {
-          setErrMsg(e?.message || 'Unable to scan folder.');
+        if (e?.name === 'AbortError') return;
+        if (e?.name === 'SecurityError') {
+          folderInputRef.current?.click();
+          return;
         }
+        setErrMsg(e?.message || 'Unable to scan folder.');
       } finally {
         setBusyMsg('');
       }
@@ -215,9 +235,12 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
           setErrMsg('No valid datasets (.ab1 folders) detected in the selected database directory.');
         }
       } catch (e: any) {
-        if (e?.name !== 'AbortError') {
-          setErrMsg(e?.message || 'Unable to scan database folder.');
+        if (e?.name === 'AbortError') return;
+        if (e?.name === 'SecurityError') {
+          dbFallbackInputRef.current?.click();
+          return;
         }
+        setErrMsg(e?.message || 'Unable to scan database folder.');
       } finally {
         setBusyMsg('');
       }
@@ -241,6 +264,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
   const handleStartAnalysis = async () => {
     setErrMsg('');
     try {
+      useAnalysisStore.getState().setRecoveryBanner(null);
       if (chosenSource === 'local') {
         if (stagedFiles.length === 0) {
           setErrMsg('Please add at least one .ab1 file before starting analysis.');
@@ -278,6 +302,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
         });
         setStagedFiles([]);
         setStagedRefFile(null);
+        useDisplayStore.getState().setActiveTab('chromatogram');
         onClose();
       } else {
         if (!selectedDataset) {
@@ -301,6 +326,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
           overrideRef = { text: await refFile.text(), name: refFile.name };
         }
         await dispatchAb1FilesToStore(ab1Files, overrideRef, { append: false });
+        useDisplayStore.getState().setActiveTab('chromatogram');
         onClose();
       }
     } catch (e: any) {

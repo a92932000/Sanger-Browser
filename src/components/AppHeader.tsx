@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
 
@@ -6,6 +6,7 @@ interface AppHeaderProps {
   onOpenWizard: () => void;
   onNewSession: () => void;
   onSelectFastaId: (fastaId: string | null) => void;
+  onLoadFastaFile: (file: File) => Promise<void>;
   onJumpVariant: (dir: -1 | 1) => void;
 }
 
@@ -13,6 +14,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   onOpenWizard,
   onNewSession,
   onSelectFastaId,
+  onLoadFastaFile,
   onJumpVariant,
 }) => {
   const {
@@ -28,6 +30,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
 
   const { center, span, setViewport, panBy, zoomBy } = useDisplayStore();
   const [regionInput, setRegionInput] = useState('');
+  const headerFastaInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!alignment || !variantResult) {
@@ -138,6 +141,26 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
               </>
             )}
           </select>
+          <button
+            type="button"
+            className="btn-secondary"
+            style={{ padding: '4px 8px', fontSize: 11, fontWeight: 600 }}
+            onClick={() => headerFastaInputRef.current?.click()}
+            title="Load or replace Reference FASTA file (.fa, .fasta, .fna)"
+          >
+            {hasRefEntries ? 'Replace FASTA' : 'Load FASTA'}
+          </button>
+          <input
+            ref={headerFastaInputRef}
+            type="file"
+            accept=".fa,.fasta,.fna,.txt"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) void onLoadFastaFile(f);
+            }}
+          />
         </div>
 
         <input

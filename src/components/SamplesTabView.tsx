@@ -364,9 +364,19 @@ export const SamplesTabView: React.FC<SamplesTabViewProps> = ({
                 <span>
                   <strong>Samples:</strong> {filteredDatasets[activeDsIdx].ab1Count} trace(s)
                 </span>
-                <span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <strong>Reference FASTA:</strong>{' '}
-                  {filteredDatasets[activeDsIdx].refFileName || 'None (Auto Consensus)'}
+                  <span style={{ color: fastaName ? '#059669' : '#64748B', fontWeight: 600 }}>
+                    {fastaName || filteredDatasets[activeDsIdx].refFileName || 'None (Auto Consensus)'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ fontSize: 11, padding: '2px 7px' }}
+                    onClick={() => refFastaInputRef.current?.click()}
+                  >
+                    {fastaName ? 'Replace FASTA' : 'Load FASTA'}
+                  </button>
                 </span>
               </div>
             )}

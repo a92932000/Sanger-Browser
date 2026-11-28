@@ -69,6 +69,8 @@ export const App: React.FC = () => {
     settings,
     variantResult,
     primerHits,
+    isProcessing,
+    progressText,
     errors,
     setSourceMode,
     setDatabaseCatalog,
@@ -103,7 +105,9 @@ export const App: React.FC = () => {
 
   // Persist session metadata & handles to IndexedDB on meaningful state changes
   useEffect(() => {
-    if (sourceMode === 'none' && samples.length === 0) return;
+    if (sourceMode === 'none') return;
+    if (sourceMode === 'local' && samples.length === 0) return;
+    if (sourceMode === 'database' && samples.length === 0 && !activeDatasetId) return;
     const timer = window.setTimeout(() => {
       void saveSessionToIndexedDb({
         savedAt: Date.now(),
@@ -143,6 +147,10 @@ export const App: React.FC = () => {
     (async () => {
       const saved = await loadSessionFromIndexedDb();
       if (cancelled || !saved || saved.sourceMode === 'none') return;
+      if (saved.sourceMode === 'local' && (!saved.samples || saved.samples.length === 0)) {
+        void clearSessionFromIndexedDb();
+        return;
+      }
 
       recoveredRecordRef.current = saved;
       setWizardOpen(false);
@@ -373,6 +381,21 @@ export const App: React.FC = () => {
     const w = new Worker(new URL('./workers/bio.worker.ts', import.meta.url), {
       type: 'module',
     });
+
+    w.onerror = (err) => {
+      console.error('Bio worker error:', err);
+      useAnalysisStore.getState().setProcessing(false, '');
+      useAnalysisStore.setState({
+        errors: [`Sequence analysis worker error: ${err.message || 'Failed to execute worker script'}`],
+      });
+    };
+
+    w.onmessageerror = () => {
+      useAnalysisStore.getState().setProcessing(false, '');
+      useAnalysisStore.setState({
+        errors: ['Sequence analysis worker failed to deserialize message.'],
+      });
+    };
 
     w.onmessage = (e: MessageEvent<any>) => {
       const msg = e.data;
@@ -837,6 +860,9 @@ export const App: React.FC = () => {
     sampleHandlesRef.current = {};
     dbRootHandleRef.current = null;
     localDirHandleRef.current = null;
+    pendingSamplesMetaRef.current = null;
+    recoveredRecordRef.current = null;
+    setRecoveryBanner(null);
     void clearSessionFromIndexedDb();
     resetSession();
     setActiveTab('chromatogram');
@@ -866,6 +892,7 @@ export const App: React.FC = () => {
         onOpenWizard={() => setWizardOpen(true)}
         onNewSession={handleNewSession}
         onSelectFastaId={handleSelectFastaId}
+        onLoadFastaFile={applyFastaFileWithAutoSelect}
         onJumpVariant={jumpVariant}
       />
 
@@ -1034,6 +1061,63 @@ export const App: React.FC = () => {
         </div>
 
         <div className="tab-panel">
+          {isProcessing && !hasData && (
+            <div
+              style={{
+                background: '#EFF6FF',
+                border: '1px solid #93C5FD',
+                color: '#1E40AF',
+                padding: '18px 20px',
+                borderRadius: 8,
+                marginTop: 12,
+                fontSize: 13,
+                fontWeight: 600,
+                textAlign: 'center',
+              }}
+            >
+              {progressText || 'Aligning sequences and calling variants...'}
+            </div>
+          )}
+
+          {!isProcessing && !hasData && activeTab !== 'samples' && activeTab !== 'setting' && (
+            <div
+              style={{
+                background: '#FFFFFF',
+                border: '1px solid #CBD5E1',
+                borderRadius: 8,
+                padding: '32px 20px',
+                marginTop: 12,
+                textAlign: 'center',
+                color: '#475569',
+              }}
+            >
+              <div style={{ fontSize: 15, fontWeight: 700, color: '#0F172A', marginBottom: 6 }}>
+                No sequence alignment loaded yet
+              </div>
+              <div style={{ fontSize: 13, marginBottom: 14 }}>
+                Select .ab1 trace files via the Setup Wizard or add samples in the Samples tab to begin analysis.
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'center', gap: 10 }}>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ fontSize: 13, padding: '6px 14px', fontWeight: 600 }}
+                  onClick={() => setWizardOpen(true)}
+                >
+                  Open Setup Wizard
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 13, padding: '6px 14px' }}
+                  onClick={() => setActiveTab('samples')}
+                >
+                  Go to Samples Tab
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'chromatogram' && <ChromatogramCanvas />}
           {activeTab === 'sites' && <SitePanelsView />}
           {activeTab === 'heatmap' && <HeatmapView />}

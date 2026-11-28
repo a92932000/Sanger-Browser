@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { generateVcfContent } from '../utils/localDbAndVcf';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
 import { BASE_COL, VAR_COL, VariantType, isMapped } from '../types/sanger';
@@ -112,18 +113,25 @@ export const ChromatogramCanvas: React.FC = () => {
   const hoverRafRef = useRef<number | null>(null);
   const pendingHoverEventRef = useRef<{ clientX: number; clientY: number } | null>(null);
 
-  useEffect(() => {
+  const hasReadyData = Boolean(alignment && variantResult);
+  useLayoutEffect(() => {
     const el = wrapperRef.current;
     if (!el) return;
     const updateW = () => {
-      const w = el.clientWidth;
-      if (w > 200) setContainerWidth(w);
+      const w = el.getBoundingClientRect().width || el.clientWidth;
+      if (w > 0) setContainerWidth(Math.floor(w));
     };
     updateW();
+    const rafId = requestAnimationFrame(updateW);
     const ro = new ResizeObserver(updateW);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+    window.addEventListener('resize', updateW);
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
+      window.removeEventListener('resize', updateW);
+    };
+  }, [hasReadyData]);
 
   const active = samples.filter((s) => s.use && alignment?.reads[s.id]?.ok);
   const hasFoundLane = showAnnot && primerHits.length > 0;
@@ -544,7 +552,37 @@ export const ChromatogramCanvas: React.FC = () => {
     previewCfg,
   ]);
 
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+      }
+    };
+  }, []);
+
   if (!alignment || !variantResult) return null;
+
+  const handleExportVcf = () => {
+    if (!alignment || !variantResult) return;
+    const vcfText = generateVcfContent({
+      variantResult,
+      samples,
+      reads: alignment.reads,
+      chromName: alignment.chrom || (alignment.hasRef ? 'Reference' : 'Consensus'),
+      hasRef: alignment.hasRef,
+      refLength: alignment.refSeq?.length || variantResult.L,
+    });
+    const blob = new Blob([vcfText], { type: 'text/vcard;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const baseTag = (alignment.chrom || 'SangerBrowser').replace(/[^a-zA-Z0-9._-]+/g, '_');
+    a.href = url;
+    a.download = `${baseTag}_variants.vcf`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
 
   const handleExport = (cfg: ExportConfig) => {
     const customTotalW = cfg.sameSize ? undefined : (cfg.widthCm / 2.54) * 96;
@@ -657,13 +695,6 @@ export const ChromatogramCanvas: React.FC = () => {
     });
   };
 
-  useEffect(() => {
-    return () => {
-      if (hoverRafRef.current !== null) {
-        cancelAnimationFrame(hoverRafRef.current);
-      }
-    };
-  }, []);
 
   return (
     <div ref={wrapperRef} style={{ width: '100%' }}>
@@ -796,6 +827,16 @@ export const ChromatogramCanvas: React.FC = () => {
           onResetPreview={() => setPreviewCfg(null)}
           onDownload={handleExport}
         />
+
+        <button
+          type="button"
+          className="btn-secondary"
+          style={{ fontSize: 12, padding: '5px 10px', fontWeight: 600 }}
+          onClick={handleExportVcf}
+          title="Export detected variant sites in VCF v4.2 format"
+        >
+          Export VCF
+        </button>
       </div>
 
       {previewCfg && !previewCfg.sameSize && (
