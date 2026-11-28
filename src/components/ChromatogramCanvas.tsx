@@ -37,6 +37,45 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+interface HoverSignalInfo {
+  clientX: number;
+  clientY: number;
+  sampleName: string;
+  flipped: boolean;
+  refPos: number;
+  sampleBase: string;
+  isInsertion: boolean;
+  phred: number | null;
+  traceIndex: number;
+  sigA: number;
+  sigC: number;
+  sigG: number;
+  sigT: number;
+  pctA: number;
+  pctC: number;
+  pctG: number;
+  pctT: number;
+}
+
+function findNearestIndex(arr: ArrayLike<number>, target: number): number {
+  const n = arr.length;
+  if (n === 0) return -1;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo > 0 && Math.abs(arr[lo - 1] - target) <= Math.abs(arr[lo] - target)) {
+    return lo - 1;
+  }
+  return lo;
+}
+
 export const ChromatogramCanvas: React.FC = () => {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -69,6 +108,9 @@ export const ChromatogramCanvas: React.FC = () => {
   const [labelPt, setLabelPt] = useState(10);
   const [basePt, setBasePt] = useState(10);
   const [previewCfg, setPreviewCfg] = useState<ExportConfig | null>(null);
+  const [hoverInfo, setHoverInfo] = useState<HoverSignalInfo | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverEventRef = useRef<{ clientX: number; clientY: number } | null>(null);
 
   useEffect(() => {
     const el = wrapperRef.current;
@@ -126,7 +168,7 @@ export const ChromatogramCanvas: React.FC = () => {
     const plotW = Math.max(260, targetTotalW - labelW - 14);
     const rowH = customRowH || effTrackPx;
     const foundLaneH = hasFoundLane ? 24 : 0;
-    const hdrH = 88 + foundLaneH;
+    const hdrH = 100 + foundLaneH;
     const width = labelW + plotW + 14;
     const height = hdrH + active.length * rowH + 10;
 
@@ -192,7 +234,7 @@ export const ChromatogramCanvas: React.FC = () => {
             drawnPositions.add(site.pos);
             const vx = posToX(site.pos - 0.5);
             ctx.fillStyle = VAR_COL[vType];
-            ctx.fillRect(vx, 58, baseW, height - 62);
+            ctx.fillRect(vx, 70, baseW, height - 74);
           }
 
           if (vType === 'DEL' || vType === 'INS') {
@@ -221,7 +263,7 @@ export const ChromatogramCanvas: React.FC = () => {
         const leftEdge = cx - tw / 2;
         if (leftEdge >= lastTagRightX + 4) {
           ctx.fillStyle = VAR_DARK[info.vType];
-          ctx.fillText(info.text, cx, 56);
+          ctx.fillText(info.text, cx, 68);
           lastTagRightX = cx + tw / 2;
         }
       }
@@ -274,7 +316,7 @@ export const ChromatogramCanvas: React.FC = () => {
     ctx.font = `${Math.max(9, labelPx - 1)}px sans-serif`;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.fillText(seqRowLabel, labelW - 12, 72);
+    ctx.fillText(seqRowLabel, labelW - 12, 84);
 
     for (let p = lo; p <= hi; p++) {
       const idx = p - variantResult.cmin;
@@ -285,9 +327,9 @@ export const ChromatogramCanvas: React.FC = () => {
           if (baseW >= 8) {
             ctx.font = `bold ${basePx}px sans-serif`;
             ctx.textAlign = 'center';
-            ctx.fillText(b, posToX(p), 72);
+            ctx.fillText(b, posToX(p), 84);
           } else {
-            ctx.fillRect(posToX(p - 0.5), 64, baseW, 14);
+            ctx.fillRect(posToX(p - 0.5), 76, baseW, 14);
           }
         }
       }
@@ -295,7 +337,7 @@ export const ChromatogramCanvas: React.FC = () => {
 
     // 4. Found 序列搜尋軌道
     if (hasFoundLane) {
-      const laneTop = 84;
+      const laneTop = 96;
       const laneH = 18;
       const laneMidY = laneTop + laneH / 2;
 
@@ -518,6 +560,116 @@ export const ChromatogramCanvas: React.FC = () => {
     );
   };
 
+  // 計算中心點倒三角形 Icon 的水平像素位置（與 renderWithContext 的 posToX 完全同源）
+  const layout = computeLayout();
+  const centerInView = center >= layout.lo - 0.5 && center <= layout.hi + 0.5;
+  const centerIconX =
+    layout.labelW + ((center - (layout.lo - 0.5)) / layout.nBases) * layout.plotW;
+
+  const updateHoverFromClientPos = (clientX: number, clientY: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas || !alignment || !variantResult) {
+      setHoverInfo(null);
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+
+    const { lo, hi, nBases, labelW, plotW, rowH, hdrH } = computeLayout();
+    // 排除樣本名稱區、右側邊界、座標軸與標頭區域
+    if (x < labelW || x > labelW + plotW || y < hdrH) {
+      setHoverInfo(null);
+      return;
+    }
+
+    const sampleIdx = Math.floor((y - hdrH) / rowH);
+    if (sampleIdx < 0 || sampleIdx >= active.length) {
+      setHoverInfo(null);
+      return;
+    }
+
+    const sample = active[sampleIdx];
+    const rd = alignment.reads[sample.id];
+    if (!rd || !rd.ok) {
+      setHoverInfo(null);
+      return;
+    }
+
+    const hoverCoord = lo - 0.5 + ((x - labelW) / plotW) * nBases;
+    if (hoverCoord < lo - 0.5 || hoverCoord > hi + 0.5) {
+      setHoverInfo(null);
+      return;
+    }
+
+    const warp = getReadWarp(rd);
+    if (!warp.ct || warp.ct.length === 0) {
+      setHoverInfo(null);
+      return;
+    }
+
+    const tIdx = findNearestIndex(warp.ct, hoverCoord);
+    if (tIdx < 0) {
+      setHoverInfo(null);
+      return;
+    }
+
+    // 確認該樣本在此座標確實有有效訊號覆盖（避免在該樣本無讀長覆蓋的空白區誤顯示）
+    const nearestCoord = warp.ct[tIdx];
+    if (Math.abs(nearestCoord - hoverCoord) > 1.2) {
+      setHoverInfo(null);
+      return;
+    }
+
+    const bIdx = warp.x && warp.x.length > 0 ? findNearestIndex(warp.x, hoverCoord) : -1;
+    const hasCloseBase = bIdx >= 0 && Math.abs(warp.x[bIdx] - hoverCoord) <= 1.2;
+    const sampleBase = hasCloseBase ? rd.p1[bIdx] || '-' : '-';
+    const isInsertion =
+      hasCloseBase &&
+      (rd.coord[bIdx] === null ||
+        rd.coord[bIdx] === undefined ||
+        !Number.isFinite(rd.coord[bIdx]) ||
+        rd.coord[bIdx] < 0);
+
+    const qualArr = (rd as any).qual ?? (rd as any).q1 ?? (rd as any).phred;
+    const rawPhred = hasCloseBase && qualArr ? Number(qualArr[bIdx]) : NaN;
+    const phred = Number.isFinite(rawPhred) ? rawPhred : null;
+
+    const sigA = Math.round(rd.trace.A[tIdx] ?? 0);
+    const sigC = Math.round(rd.trace.C[tIdx] ?? 0);
+    const sigG = Math.round(rd.trace.G[tIdx] ?? 0);
+    const sigT = Math.round(rd.trace.T[tIdx] ?? 0);
+    const totalSig = Math.max(1, sigA + sigC + sigG + sigT);
+
+    setHoverInfo({
+      clientX,
+      clientY,
+      sampleName: sample.name,
+      flipped: Boolean(rd.flipped),
+      refPos: Math.round(hoverCoord),
+      sampleBase,
+      isInsertion,
+      phred,
+      traceIndex: tIdx,
+      sigA,
+      sigC,
+      sigG,
+      sigT,
+      pctA: Math.round((sigA / totalSig) * 1000) / 10,
+      pctC: Math.round((sigC / totalSig) * 1000) / 10,
+      pctG: Math.round((sigG / totalSig) * 1000) / 10,
+      pctT: Math.round((sigT / totalSig) * 1000) / 10,
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+      }
+    };
+  }, []);
+
   return (
     <div ref={wrapperRef} style={{ width: '100%' }}>
       <div
@@ -679,17 +831,32 @@ export const ChromatogramCanvas: React.FC = () => {
         style={{ width: '100%', overflowX: 'auto', cursor: 'grab', background: '#FFFFFF' }}
         onMouseDown={(e) => {
           dragRef.current = { dragging: true, startX: e.clientX, moved: false };
+          setHoverInfo(null);
         }}
         onMouseMove={(e) => {
-          if (!dragRef.current.dragging) return;
-          const dx = e.clientX - dragRef.current.startX;
-          if (Math.abs(dx) > 10) {
-            dragRef.current.moved = true;
-            const basesDelta = Math.round((-dx / Math.max(400, containerWidth)) * span);
-            if (basesDelta !== 0) {
-              panBy(basesDelta, variantResult.cmin, variantResult.cmax);
-              dragRef.current.startX = e.clientX;
+          if (dragRef.current.dragging) {
+            setHoverInfo(null);
+            const dx = e.clientX - dragRef.current.startX;
+            if (Math.abs(dx) > 10) {
+              dragRef.current.moved = true;
+              const basesDelta = Math.round((-dx / Math.max(400, containerWidth)) * span);
+              if (basesDelta !== 0) {
+                panBy(basesDelta, variantResult.cmin, variantResult.cmax);
+                dragRef.current.startX = e.clientX;
+              }
             }
+            return;
+          }
+
+          pendingHoverEventRef.current = { clientX: e.clientX, clientY: e.clientY };
+          if (hoverRafRef.current === null) {
+            hoverRafRef.current = requestAnimationFrame(() => {
+              hoverRafRef.current = null;
+              const pt = pendingHoverEventRef.current;
+              if (pt && !dragRef.current.dragging) {
+                updateHoverFromClientPos(pt.clientX, pt.clientY);
+              }
+            });
           }
         }}
         onMouseUp={() => {
@@ -697,6 +864,8 @@ export const ChromatogramCanvas: React.FC = () => {
         }}
         onMouseLeave={() => {
           dragRef.current.dragging = false;
+          pendingHoverEventRef.current = null;
+          setHoverInfo(null);
         }}
         onClick={(e) => {
           if (dragRef.current.moved) return;
@@ -711,8 +880,122 @@ export const ChromatogramCanvas: React.FC = () => {
           }
         }}
       >
-        <canvas ref={canvasRef} style={{ display: 'block' }} />
+        <div
+          style={{
+            position: 'relative',
+            width: layout.width,
+            height: layout.height,
+          }}
+        >
+          <canvas ref={canvasRef} style={{ display: 'block' }} />
+
+          {/* 獨立 HTML/SVG Overlay：目前 center 座標位置的倒三角形 Icon（不會進入匯出圖片） */}
+          {centerInView && (
+            <svg
+              aria-label={`Center position ${Math.round(center)}`}
+              width={12}
+              height={8}
+              viewBox="0 0 12 8"
+              style={{
+                position: 'absolute',
+                left: centerIconX - 6,
+                top: 49,
+                pointerEvents: 'none',
+                display: 'block',
+                overflow: 'visible',
+              }}
+            >
+              <polygon
+                points="0,0 12,0 6,8"
+                fill="#DC2626"
+                stroke="#FFFFFF"
+                strokeWidth="0.8"
+              />
+            </svg>
+          )}
+        </div>
       </div>
+
+      {/* 訊號資訊 Hover Tooltip（獨立 DOM Overlay，pointerEvents: none） */}
+      {hoverInfo && (
+        <div
+          style={{
+            position: 'fixed',
+            left: Math.min(window.innerWidth - 235, hoverInfo.clientX + 14),
+            top: Math.min(window.innerHeight - 165, hoverInfo.clientY + 14),
+            zIndex: 3000,
+            pointerEvents: 'none',
+            background: 'rgba(15, 23, 42, 0.92)',
+            color: '#F8FAFC',
+            borderRadius: 6,
+            padding: '8px 10px',
+            fontSize: 11.5,
+            lineHeight: 1.45,
+            boxShadow: '0 8px 20px rgba(15, 23, 42, 0.32)',
+            border: '1px solid rgba(148, 163, 184, 0.35)',
+            minWidth: 210,
+            backdropFilter: 'blur(2px)',
+          }}
+        >
+          <div style={{ fontWeight: 700, color: '#FFFFFF', marginBottom: 2 }}>
+            {hoverInfo.sampleName}
+            {hoverInfo.flipped && (
+              <span style={{ color: '#FBBF24', marginLeft: 5 }}>(rc)</span>
+            )}
+          </div>
+          <div style={{ color: '#CBD5E1', fontSize: 11, marginBottom: 5 }}>
+            Pos:{' '}
+            <strong style={{ color: '#F8FAFC' }}>
+              {alignment.chrom ? `${alignment.chrom}:` : ''}
+              {hoverInfo.refPos.toLocaleString()}
+            </strong>
+            {' • '}
+            Base:{' '}
+            <strong style={{ color: '#38BDF8' }}>
+              {hoverInfo.sampleBase}
+              {hoverInfo.isInsertion ? ' (ins)' : ''}
+            </strong>
+            {hoverInfo.phred !== null && (
+              <>
+                {' • '}Q: <strong style={{ color: '#4ADE80' }}>{hoverInfo.phred}</strong>
+              </>
+            )}
+          </div>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(4, 1fr)',
+              gap: 4,
+              borderTop: '1px solid rgba(148, 163, 184, 0.25)',
+              paddingTop: 5,
+              textAlign: 'center',
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            {(
+              [
+                { ch: 'A', val: hoverInfo.sigA, pct: hoverInfo.pctA, col: '#4ADE80' },
+                { ch: 'C', val: hoverInfo.sigC, pct: hoverInfo.pctC, col: '#60A5FA' },
+                { ch: 'G', val: hoverInfo.sigG, pct: hoverInfo.pctG, col: '#E2E8F0' },
+                { ch: 'T', val: hoverInfo.sigT, pct: hoverInfo.pctT, col: '#F87171' },
+              ] as const
+            ).map((item) => (
+              <div
+                key={item.ch}
+                style={{
+                  background: 'rgba(30, 41, 59, 0.8)',
+                  borderRadius: 4,
+                  padding: '3px 2px',
+                }}
+              >
+                <div style={{ fontWeight: 700, color: item.col }}>{item.ch}</div>
+                <div style={{ fontSize: 11, color: '#F8FAFC' }}>{item.val}</div>
+                <div style={{ fontSize: 10, color: '#94A3B8' }}>{item.pct}%</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <div style={{ fontSize: 12, color: '#64748B', marginTop: 6 }}>
         Tip: Drag horizontally to pan, or click any base position to center.
       </div>

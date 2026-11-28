@@ -268,8 +268,80 @@ export const App: React.FC = () => {
           candidates,
         });
       } else {
+        // 無痕模式或傳統 <input type="file"> 匯入時無持久化 FileSystemHandle，點擊按鈕直接觸發檔案選擇器補載入
         useAnalysisStore.setState({ samples: updatedMetas });
-        setRecoveryBanner('Original local files could not be accessed automatically. Use "+ Add Files" to reload traces.');
+        const promptManualFileReselect = (): Promise<{ files: File[]; candidates: IncomingAb1Candidate[] }> =>
+          new Promise(async (resolve) => {
+            if ('showOpenFilePicker' in window) {
+              try {
+                const handles: FileSystemFileHandle[] = await (window as any).showOpenFilePicker({
+                  multiple: true,
+                  types: [
+                    {
+                      description: 'Sanger Trace Files (.ab1, .abi, .scf)',
+                      accept: { 'application/octet-stream': ['.ab1', '.abi', '.scf'] },
+                    },
+                  ],
+                });
+                const pickedFiles: File[] = [];
+                const pickedCandidates: IncomingAb1Candidate[] = [];
+                for (const h of handles) {
+                  const f = await h.getFile();
+                  pickedFiles.push(f);
+                  pickedCandidates.push({ file: f, relativePath: f.name, handle: h });
+                }
+                resolve({ files: pickedFiles, candidates: pickedCandidates });
+                return;
+              } catch (err: any) {
+                if (err?.name === 'AbortError') {
+                  resolve({ files: [], candidates: [] });
+                  return;
+                }
+              }
+            }
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.multiple = true;
+            input.accept = '.ab1,.abi,.scf';
+            input.onchange = () => {
+              const list = Array.from(input.files || []);
+              resolve({
+                files: list,
+                candidates: list.map((f) => ({ file: f, relativePath: f.name })),
+              });
+            };
+            input.oncancel = () => resolve({ files: [], candidates: [] });
+            input.click();
+          });
+
+        const { files: reselectedFiles, candidates: reselectedCandidates } = await promptManualFileReselect();
+        if (reselectedFiles.length > 0) {
+          // 依原始檔名比對並保留先前的樣本名稱、use/ctl 勾選狀態與倍數設定
+          const metaByFile = new Map(record.samples.map((m) => [m.file.toLowerCase(), m]));
+          const matchedMetas: SampleMeta[] = reselectedFiles.map((f, idx) => {
+            const prev = metaByFile.get(f.name.toLowerCase());
+            return prev
+              ? { ...prev, sel: false, missingFile: false }
+              : {
+                  id: `reloaded_${Date.now()}_${idx}`,
+                  file: f.name,
+                  name: f.name.replace(/\.(ab1|abi|scf)$/i, ''),
+                  use: true,
+                  sel: false,
+                  ctl: false,
+                  ploidy: record.globalPloidy || 2,
+                  ploidyEst: null,
+                  missingFile: false,
+                };
+          });
+          pendingSamplesMetaRef.current = matchedMetas;
+          await dispatchAb1FilesToStore(reselectedFiles, null, {
+            append: false,
+            candidates: reselectedCandidates,
+          });
+        } else {
+          setRecoveryBanner('Original local files could not be accessed automatically. Click "Restore Folder / File Access" or "+ Add Files" to reload traces.');
+        }
       }
     }
   };
@@ -575,13 +647,50 @@ export const App: React.FC = () => {
     triggerRealign(null, settings.trim5, settings.trim3, 'Re-aligning to Auto Consensus...');
   };
 
-  // Local Files Mode handlers in Samples Tab
-  const handleAddLocalFiles = async (files: File[]) => {
-    setSourceMode('local');
-    await dispatchAb1FilesToStore(files, null, { append: true });
+  // 共用：若目前有 session 還原產生的 missingFile 佔位列，依檔名對應並替換，保留原樣本設定
+  const prepareMissingReplacement = (incomingFiles: File[]): boolean => {
+    const curSamples = useAnalysisStore.getState().samples;
+    const hasMissing = curSamples.some((s) => s.missingFile);
+    if (!hasMissing) return true;
+
+    const incomingMap = new Map(incomingFiles.map((f) => [f.name.toLowerCase(), f]));
+    const remainingSamples = curSamples.filter(
+      (s) => !(s.missingFile && incomingMap.has(s.file.toLowerCase()))
+    );
+    const matchedMetas: SampleMeta[] = incomingFiles.map((f, idx) => {
+      const prev = curSamples.find(
+        (s) => s.missingFile && s.file.toLowerCase() === f.name.toLowerCase()
+      );
+      return prev
+        ? { ...prev, sel: false, missingFile: false }
+        : {
+            id: `local_${Date.now()}_${idx}`,
+            file: f.name,
+            name: f.name.replace(/\.(ab1|abi|scf)$/i, ''),
+            use: true,
+            sel: false,
+            ctl: false,
+            ploidy: useAnalysisStore.getState().globalPloidy || 2,
+            ploidyEst: null,
+            missingFile: false,
+          };
+    });
+
+    useAnalysisStore.setState({ samples: remainingSamples });
+    pendingSamplesMetaRef.current = [...remainingSamples, ...matchedMetas];
+    return remainingSamples.length > 0;
   };
 
-  const handleAddLocalFolder = async () => {
+  // Local Files Mode handlers in Samples Tab
+  const handleAddLocalFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    setSourceMode('local');
+    setRecoveryBanner(null);
+    const shouldAppend = prepareMissingReplacement(files);
+    await dispatchAb1FilesToStore(files, null, { append: shouldAppend });
+  };
+
+  const handleAddLocalFolder = async (): Promise<boolean> => {
     if ('showDirectoryPicker' in window) {
       try {
         const dirHandle: FileSystemDirectoryHandle = await (window as any).showDirectoryPicker({
@@ -589,29 +698,36 @@ export const App: React.FC = () => {
         });
         localDirHandleRef.current = dirHandle;
         const { ab1Files, candidates, preferredRef } = await collectFilesFromDirectoryHandle(dirHandle);
-        if (ab1Files.length === 0) return;
+        if (ab1Files.length === 0) return true;
         setSourceMode('local');
+        setRecoveryBanner(null);
+        const shouldAppend = prepareMissingReplacement(ab1Files);
         const hasExistingRef = Boolean(useAnalysisStore.getState().fastaName);
         let overrideRef: { text: string; name: string } | null = null;
         if (!hasExistingRef && preferredRef) {
           overrideRef = { text: await preferredRef.text(), name: preferredRef.name };
         }
         await dispatchAb1FilesToStore(ab1Files, overrideRef, {
-          append: true,
+          append: shouldAppend,
           candidates,
           dirHandle,
         });
-        return;
+        return true;
       } catch (err: any) {
-        if (err?.name === 'AbortError') return;
+        if (err?.name === 'AbortError') return true;
+        // 若因 HTTP 非安全連線或沙盒限制拋出 SecurityError，回傳 false 讓按鈕自動改用 <input webkitdirectory>
+        return false;
       }
     }
+    return false;
   };
 
   const handleAddLocalFolderFallback = async (files: File[]) => {
     const ab1s = files.filter((f) => /\.(ab1|abi|scf)$/i.test(f.name));
     if (ab1s.length === 0) return;
     setSourceMode('local');
+    setRecoveryBanner(null);
+    const shouldAppend = prepareMissingReplacement(ab1s);
     const hasExistingRef = Boolean(useAnalysisStore.getState().fastaName);
     const fastas = files.filter((f) => /\.(fa|fasta|fna)$/i.test(f.name));
     const preferredRef =
@@ -620,7 +736,7 @@ export const App: React.FC = () => {
     if (!hasExistingRef && preferredRef) {
       overrideRef = { text: await preferredRef.text(), name: preferredRef.name };
     }
-    await dispatchAb1FilesToStore(ab1s, overrideRef, { append: true });
+    await dispatchAb1FilesToStore(ab1s, overrideRef, { append: shouldAppend });
   };
 
   const handleRemoveSelectedSamples = (ids: string[]) => {

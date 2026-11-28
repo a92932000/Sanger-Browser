@@ -47,7 +47,7 @@ const HeaderWithTip: React.FC<HeaderHelpProps> = ({ label, tip, align = 'center'
 
 export interface SamplesTabViewProps {
   onAddLocalFiles?: (files: File[]) => Promise<void>;
-  onAddLocalFolder?: () => Promise<void>;
+  onAddLocalFolder?: () => Promise<boolean | void>;
   onAddLocalFolderFallback?: (files: File[]) => Promise<void>;
   onReplaceReferenceFasta?: (file: File) => Promise<void>;
   onClearReferenceFasta?: () => void;
@@ -412,9 +412,12 @@ export const SamplesTabView: React.FC<SamplesTabViewProps> = ({
                 type="button"
                 className="btn-secondary"
                 style={{ fontSize: 12, padding: '5px 10px' }}
-                onClick={() => {
+                onClick={async () => {
                   if (onAddLocalFolder) {
-                    void onAddLocalFolder();
+                    const handled = await onAddLocalFolder();
+                    if (handled === false) {
+                      addFolderInputRef.current?.click();
+                    }
                   } else {
                     addFolderInputRef.current?.click();
                   }

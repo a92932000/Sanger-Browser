@@ -77,7 +77,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
       {/* Left: Brand + Current Source Mode */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <span className="brand-title">Sanger Browser</span>
-        <span className="version-badge">v1.1</span>
+        <span className="version-badge">v{__APP_VERSION__}</span>
         <span
           style={{
             fontSize: 11,
