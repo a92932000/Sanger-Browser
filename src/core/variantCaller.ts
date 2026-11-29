@@ -137,6 +137,57 @@ function cleanRuns(nz: Uint8Array, W = 10, maxn = 1, minrun = 6): [number, numbe
  * Detects heterozygous / partial indels by testing whether the secondary signal at each position
  * matches the REF base k positions away (shifted copy) across a sliding window of Wc = 24 bp.
  */
+/**
+ * Put partial-indel events of different samples on the same footing.
+ *
+ * A mixed (heterozygous / polyploid) indel is seen from two sides: a read whose called bases follow the
+ * normal allele has a plain in-frame alignment and the event is a deletion (k > 0) of the minor allele;
+ * a read whose called bases follow the DELETED allele is aligned with an explicit gap and the signal
+ * detector then sees the normal allele as the minor one (k < 0, breakpoint displaced downstream).
+ * Both describe the same locus, so the second kind is rewritten as "deletion at the gap, with the
+ * deleted-allele fraction = 1 - minor fraction". Echo events (same |k| further down the same read,
+ * inside the already frame-shifted stretch) are dropped.
+ */
+function normalizeEvents(
+  events: IndelEvent[],
+  samples: SampleMeta[],
+  gapsOf: (r: number) => { start: number; len: number }[],
+  insOf: (r: number) => { anchor: number; len: number }[],
+  flipped: boolean[]
+): IndelEvent[] {
+  const out: IndelEvent[] = [];
+  const bySample = new Map<string, IndelEvent[]>();
+  for (const ev of events) {
+    const r = samples.findIndex((s) => s.id === ev.sampleId);
+    let e = ev;
+    if (r !== -1 && ev.k < 0) {
+      const g = gapsOf(r).find((x) => x.len === -ev.k && Math.abs(x.start - ev.bp) <= 30);
+      if (g) e = { ...ev, bp: g.start, k: -ev.k, frac: 1 - ev.frac };
+    } else if (r !== -1 && ev.k > 0) {
+      // mirror case: the read's called bases CONTAIN an insertion (major path); the signal detector then
+      // sees the no-insertion allele as a "deletion" of the inserted bases. Report it as the insertion.
+      const g = insOf(r).find((x) => x.len === ev.k && Math.abs(x.anchor - ev.bp) <= 30);
+      if (g) e = { ...ev, bp: g.anchor, k: -ev.k, frac: 1 - ev.frac };
+    }
+    const list = bySample.get(ev.sampleId) ?? [];
+    list.push(e);
+    bySample.set(ev.sampleId, list);
+  }
+  for (const [sid, list] of bySample) {
+    const r = samples.findIndex((s) => s.id === sid);
+    const fl = r !== -1 && flipped[r];
+    // earliest in read direction first
+    list.sort((a, b) => (fl ? b.bp - a.bp : a.bp - b.bp));
+    const kept: IndelEvent[] = [];
+    for (const e of list) {
+      const echo = kept.some((q) => Math.abs(q.k) === Math.abs(e.k) && Math.abs(q.bp - e.bp) <= 100);
+      if (!echo) kept.push(e);
+    }
+    out.push(...kept);
+  }
+  return out;
+}
+
 function detectPartialIndels(
   samples: SampleMeta[],
   sigA: Float32Array[],
@@ -612,6 +663,42 @@ export function callVariants(
       cmin,
       L
     );
+    events = normalizeEvents(
+      events,
+      activeSamples,
+      (r) => {
+        const rd = bundle.reads[activeSamples[r].id];
+        const gaps: { start: number; len: number }[] = [];
+        if (!rd || !rd.ok) return gaps;
+        let prev = NaN;
+        for (let i = rd.alnStart; i <= rd.alnEnd; i++) {
+          const c = rd.coord[i];
+          if (c === NO_COORD) continue;
+          if (Number.isFinite(prev) && c - prev > 2) gaps.push({ start: prev + 1, len: c - prev - 1 });
+          prev = c;
+        }
+        return gaps;
+      },
+      (r) => {
+        const rd = bundle.reads[activeSamples[r].id];
+        const ins: { anchor: number; len: number }[] = [];
+        if (!rd || !rd.ok) return ins;
+        let anchor = NaN;
+        let run = 0;
+        for (let i = rd.alnStart; i <= rd.alnEnd; i++) {
+          const c = rd.coord[i];
+          if (c === NO_COORD) {
+            run++;
+          } else {
+            if (run > 0 && Number.isFinite(anchor)) ins.push({ anchor, len: run });
+            run = 0;
+            anchor = c;
+          }
+        }
+        return ins;
+      },
+      flipped
+    );
     if (events.length > 0) {
       const keepFs = Array.from({ length: nr }, () => new Uint8Array(L).fill(1));
       for (const ev of events) {
@@ -844,7 +931,7 @@ export function callVariants(
       const nDel = grp.filter((e) => e.k > 0).length;
       const evType: VariantType = nDel * 2 >= grp.length ? 'DEL' : 'INS';
       const evAlt = `${evType === 'DEL' ? 'del' : 'ins'} ${size}bp?`;
-      const medFrac = medianOfArray(grp.map((e) => e.frac));
+      const medFrac = Math.max(...grp.map((e) => e.frac)); // MAXAF semantics: strongest sample
       const summary = grp.map((e) => `${e.sampleName}:~${Math.round(e.frac * 100)}%`).join(' ');
 
       // Merge into a site already reported at (or next to) this breakpoint instead of listing twice

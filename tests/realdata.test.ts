@@ -6,6 +6,7 @@ import path from 'path';
 import { parseTraceBuffer } from '../src/core/traceFile';
 import { alignAllReads, parseFastaReference } from '../src/core/aligner';
 import { callVariants } from '../src/core/variantCaller';
+import { generateVcfContent } from '../src/utils/localDbAndVcf';
 
 const D = process.env.SANGER_TEST_DATA || path.join(__dirname, 'data');
 const have = fs.existsSync(D) && fs.readdirSync(D).some((f) => f.endsWith('.ab1'));
@@ -29,6 +30,39 @@ function callWith(fasta: string | null, rx: RegExp, over: any) {
   return callVariants(alignAllReads(cores, ref), S, { ...settings, ...over }).sites.map((s) => s.pos);
 }
 
+describe.skipIf(!have)('real data VCF (Set A, reference axis)', () => {
+  it('DEL is anchored on 211328, every REF matches the FASTA, all 7 samples carry the deletion AF', () => {
+    const faTxt = fs.readFileSync(path.join(D, 'chr10_0_21Mb.fasta'), 'utf8');
+    const seq = faTxt.split('\n').filter((l) => l && !l.startsWith('>')).join('').toUpperCase();
+    const files = fs.readdirSync(D).filter((f) => /0_21Mb.*\.ab1$/.test(f));
+    const cores: any = {};
+    for (const f of files) { const b = fs.readFileSync(path.join(D, f)); cores[f] = parseTraceBuffer(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer, f, f); }
+    const al = alignAllReads(cores, parseFastaReference(faTxt));
+    const S = files.map((f, i) => ({ id: f, file: f, name: f, use: true, sel: false, ctl: i === 0, ploidy: 3, ploidyEst: null } as any));
+    const vr = callVariants(al, S, settings);
+    const vcf = generateVcfContent({ variantResult: vr, samples: S, reads: al.reads, chromName: 'chr10.2', hasRef: true, refLength: seq.length });
+    const recs = vcf.split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split('\t'));
+    for (const r of recs) expect(seq.slice(Number(r[1]) - 211120, Number(r[1]) - 211120 + r[3].length)).toBe(r[3]);
+    const del = recs.find((r) => r[7].includes('TYPE=DEL'))!;
+    expect(del.slice(1, 5)).toEqual(['211328', '.', 'CTAAGT', 'C']);
+    const afs = del.slice(9).map((x) => x.split(':')[1]);
+    expect(afs.every((a) => a !== '.')).toBe(true);
+    expect(vcf).not.toContain('length=377');
+    // triploid genotypes (3 alleles per sample), no BC field
+    const gts = (pos: string) => recs.find((r) => r[1] === pos)!.slice(9).map((c) => c.split(':')[0]);
+    for (const r of recs) for (const c of r.slice(9)) expect(c.split(':')[0].split('/').length).toBe(3);
+    expect(vcf).not.toContain('BC');
+    expect(recs[0][8]).toBe('GT:AF');
+    const names = vcf.split('\n').find((l) => l.startsWith('#CHROM'))!.split('\t').slice(9);
+    const g241 = gts('211241'); // C>T : parent 65 % alt, type-1 samples ~99 % alt
+    expect(g241[names.findIndex((n) => n.startsWith('Mother'))]).toBe('0/1/1');
+    expect(g241[names.findIndex((n) => n.includes('representative'))]).toBe('1/1/1');
+    const gDel = gts('211328'); // 5 bp deletion: parent and type 2 ~1/3, type 1 ~1/2
+    expect(gDel[names.findIndex((n) => n.startsWith('Mother'))]).toBe('0/0/1');
+    expect(gDel[names.findIndex((n) => n.includes('representative'))]).toBe('0/1/1');
+  });
+});
+
 describe.skipIf(!have)('real data (chr10 amplicons)', () => {
   it("trim5=0 (read start included) still reports every true site; extra calls stay in the unresolved start", () => {
     const trueB = [14386675, 14386850, 14386964, 14387094, 14387116, 14387160];
@@ -37,9 +71,9 @@ describe.skipIf(!have)('real data (chr10 amplicons)', () => {
     // anything else must lie in the unresolved ends (first/last ~120 bp of the amplicon), never mid-read
     for (const p of got.filter((x) => !trueB.includes(x))) expect(p < 14386570 || p > 14387300).toBe(true);
   });
-  it('Set A (0.21Mb, ref axis): 9 SNP + 5bp indel', () => {
+  it('Set A (0.21Mb, ref axis): 9 SNP + one 5bp deletion (no echo event)', () => {
     expect(call('chr10_0_21Mb.fasta', /0_21Mb.*\.ab1$/)).toEqual([
-      '211241:SNP','211243:SNP','211256:SNP','211260:SNP','211266:SNP','211281:SNP','211303:SNP','211312:SNP','211320:SNP','211329:DEL','211388:DEL']);
+      '211241:SNP','211243:SNP','211256:SNP','211260:SNP','211266:SNP','211281:SNP','211303:SNP','211312:SNP','211320:SNP','211329:DEL']);
   });
   it('Set A consensus axis agrees with the reference axis (offset 211116) for the 9 SNPs', () => {
     const free = call(null, /0_21Mb.*\.ab1$/).filter((x) => x.endsWith('SNP')).map((x) => parseInt(x) + 211116);

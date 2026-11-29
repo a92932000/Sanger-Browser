@@ -1,4 +1,4 @@
-import { AlignedRead, VariantResult } from '../types/sanger';
+import { AlignedRead, NO_COORD, VariantResult } from '../types/sanger';
 
 export interface DbDatasetNode {
   id: string;
@@ -227,123 +227,242 @@ export async function loadSavedDbHandle(): Promise<FileSystemDirectoryHandle | n
   });
 }
 
+type VcfAllele =
+  | { kind: 'SNP'; base: string }
+  | { kind: 'DEL'; n: number }
+  | { kind: 'INS'; seq: string | null; n: number };
+
+/**
+ * VCF 4.2 export.
+ *
+ * - Deletions are anchored on the base BEFORE the deleted bases (POS = anchor, REF = anchor + deleted).
+ * - Insertions carry the real inserted sequence read from the traces (ALT = anchor + inserted). Only partial
+ *   insertions inferred from a signal shift (no sequence available) stay symbolic (<INS>, SVLEN).
+ * - Single-allele indels are left-aligned (bcftools-norm convention).
+ * - Genotypes use each sample's ploidy: dosage = round(allele fraction x ploidy), written unphased
+ *   (e.g. 0/0/1, 0/1/1, 1/1/1 for a triploid). Unknown allele fractions give a missing genotype.
+ */
 export function generateVcfContent(params: {
   variantResult: VariantResult;
-  samples: { id: string; name: string; use: boolean }[];
+  samples: { id: string; name: string; use: boolean; ploidy?: number }[];
   reads: Record<string, AlignedRead>;
   chromName: string;
   hasRef: boolean;
   refLength?: number;
 }): string {
-  const { variantResult, samples, reads, chromName, hasRef, refLength } = params;
+  const { variantResult: vr, samples, reads, chromName, hasRef, refLength } = params;
   const activeSamples = samples.filter((s) => s.use && reads[s.id]?.ok);
   const contig = (chromName || (hasRef ? 'Reference' : 'Consensus')).replace(/\s+/g, '_');
   const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+
+  // Coordinates are genomic (e.g. chr10.2:211120-211496 -> POS 211329). Declaring the length of the
+  // extracted region (377) as the contig length would put every POS outside the contig.
+  const maxPos = vr.sites.reduce((m, st) => Math.max(m, st.pos), 0);
+  const contigLenOk = !!refLength && maxPos <= refLength;
 
   const lines: string[] = [
     '##fileformat=VCFv4.2',
     `##fileDate=${today}`,
     '##source=SangerBrowserWeb',
     `##reference=${hasRef ? contig : 'Consensus'}`,
-    refLength
-      ? `##contig=<ID=${contig},length=${refLength}>`
-      : `##contig=<ID=${contig}>`,
+    contigLenOk ? `##contig=<ID=${contig},length=${refLength}>` : `##contig=<ID=${contig}>`,
+    '##ALT=<ID=INS,Description="Insertion of unknown sequence (partial indel inferred from a signal shift)">',
     '##INFO=<ID=TYPE,Number=1,Type=String,Description="Variant classification (SNP, DEL, INS, MIX)">',
-    '##INFO=<ID=DP,Number=1,Type=Integer,Description="Total read coverage at position">',
+    '##INFO=<ID=DP,Number=1,Type=Integer,Description="Number of reads (samples) covering the position">',
     '##INFO=<ID=NDIFF,Number=1,Type=Integer,Description="Number of samples differing from reference/consensus">',
-    '##INFO=<ID=NMULTI,Number=1,Type=Integer,Description="Number of multi-allelic/mixed samples">',
+    '##INFO=<ID=NMULTI,Number=1,Type=Integer,Description="Number of samples with a mixed (multi-peak) signal">',
     '##INFO=<ID=MAXAF,Number=1,Type=Float,Description="Maximum non-reference allele ratio (0-1)">',
-    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Inferred genotype (0/0, 0/1, 1/1)">',
-    '##FORMAT=<ID=AF,Number=1,Type=Float,Description="Variant allele ratio (0-1)">',
-    '##FORMAT=<ID=BC,Number=1,Type=String,Description="Called base or indel state">',
+    '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type of structural variant (symbolic ALT only)">',
+    '##INFO=<ID=SVLEN,Number=.,Type=Integer,Description="Length of the symbolic insertion(s)">',
+    '##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description="Sequence of the insertion is unknown">',
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype, unphased; allele dosage = round(AF x sample ploidy). Missing when the allele fraction could not be measured">',
+    '##FORMAT=<ID=AF,Number=A,Type=Float,Description="Fraction of the signal carried by each ALT allele (0-1)">',
   ];
 
   const sampleCols = activeSamples.map((s) => s.name.replace(/\s+/g, '_'));
   lines.push(
-    ['#CHROM', 'POS', 'ID', 'REF', 'ALT', 'QUAL', 'FILTER', 'INFO', 'FORMAT', ...sampleCols].join(
-      '\t'
-    )
+    ['#CHROM', 'POS', 'ID', 'REF', 'ALT', 'QUAL', 'FILTER', 'INFO', 'FORMAT', ...sampleCols].join('\t')
   );
 
-  for (const rawSite of variantResult.sites) {
+  const refBase = (coord: number): string => {
+    const b = vr.cons[coord - vr.cmin];
+    return b && /^[ACGT]$/i.test(b) ? b.toUpperCase() : 'N';
+  };
+  const refSpan = (from: number, to: number): string => {
+    let out = '';
+    for (let c = from; c <= to; c++) out += refBase(c);
+    return out;
+  };
+
+  for (const rawSite of vr.sites) {
     const site = rawSite as any;
-    const pos: number = site.pos;
-    const idx = pos - variantResult.cmin;
+    const P: number = site.pos;
+    const idx = P - vr.cmin;
+    const ref0 = refBase(P);
 
-    let refAllele = String(site.ref || 'N').toUpperCase();
-    if (refAllele === '.' || !refAllele) refAllele = 'N';
+    // ---- 1. which alleles occur at this site
+    const alleles: VcfAllele[] = [];
+    const addAllele = (a: VcfAllele) => {
+      const dup = alleles.some(
+        (x) =>
+          x.kind === a.kind &&
+          ((x.kind === 'SNP' && a.kind === 'SNP' && x.base === a.base) ||
+            (x.kind === 'DEL' && a.kind === 'DEL' && x.n === a.n) ||
+            (x.kind === 'INS' && a.kind === 'INS' && x.seq === a.seq && x.n === a.n))
+      );
+      if (!dup) alleles.push(a);
+    };
 
-    let altAllele = String(site.alt || '.').trim();
-    if (!altAllele || altAllele === '.') {
-      altAllele = '<' + (site.type || 'VAR') + '>';
-    } else if (/^del\s+/i.test(altAllele)) {
-      const m = altAllele.match(/(\d+)/);
-      const delLen = m ? parseInt(m[1], 10) : 1;
-      const prevIdx = idx - 1;
-      const prevBase =
-        prevIdx >= 0 && prevIdx < variantResult.L ? variantResult.cons[prevIdx] : null;
-      const anchorBase =
-        prevBase && /^[ACGT]$/i.test(prevBase) ? prevBase.toUpperCase() : 'N';
-      let deletedSeq = '';
-      for (let k = 0; k < delLen; k++) {
-        const b = variantResult.cons[idx + k];
-        deletedSeq += b && /^[ACGT]$/i.test(b) ? b.toUpperCase() : 'N';
+    for (const tok of String(site.alt || '').split('/').map((t: string) => t.trim())) {
+      if (/^[ACGT]$/i.test(tok)) {
+        if (tok.toUpperCase() !== ref0) addAllele({ kind: 'SNP', base: tok.toUpperCase() });
+      } else if (tok === '-') {
+        addAllele({ kind: 'DEL', n: 1 });
+      } else {
+        const d = /^del\s+(\d+)\s*bp/i.exec(tok);
+        const i = /^ins\s+(\d+)\s*bp/i.exec(tok);
+        if (d) addAllele({ kind: 'DEL', n: parseInt(d[1], 10) });
+        else if (i) addAllele({ kind: 'INS', seq: null, n: parseInt(i[1], 10) });
       }
-      refAllele = anchorBase + deletedSeq;
-      altAllele = anchorBase;
-    } else if (/^ins\s+/i.test(altAllele)) {
-      altAllele = `<INS:${altAllele.replace(/\s+/g, '_')}>`;
-    } else {
-      altAllele = altAllele
-        .split('/')
-        .map((a) => (a === '-' ? '<DEL>' : a.toUpperCase()))
-        .join(',');
     }
 
-    const rawMaxMaf = Number(site.maxMaf ?? site.max_maf ?? 0);
-    const maxAf = Number.isFinite(rawMaxMaf) ? +(rawMaxMaf / 100).toFixed(3) : 0;
-    const dp = Number(site.cov ?? 0);
-    const nDiff = Number(site.nDiff ?? site.n_diff ?? 0);
-    const nMulti = Number(site.nMulti ?? site.n_multi ?? 0);
-
-    const info = [
-      `TYPE=${site.type || 'SNP'}`,
-      `DP=${dp}`,
-      `NDIFF=${nDiff}`,
-      `NMULTI=${nMulti}`,
-      `MAXAF=${maxAf}`,
-    ].join(';');
-
-    const formatFields = activeSamples.map((s) => {
-      const ratioPct = site.ratios?.[s.id];
-      const baseCall =
-        idx >= 0 && idx < variantResult.L
-          ? variantResult.baseMatrix[s.id]?.[idx] || '.'
-          : '.';
-
-      if (ratioPct === undefined || !Number.isFinite(ratioPct)) {
-        return `./.:.:${baseCall || '.'}`;
+    // inserted sequences actually present in the reads (anchor = base at coordinate P)
+    const insSeqOf = new Map<string, string>(); // sampleId -> inserted sequence
+    for (const s of activeSamples) {
+      if (vr.insMatrix[s.id]?.[idx] !== 1) continue;
+      const rd = reads[s.id];
+      const at = Array.from(rd.coord).indexOf(P);
+      if (at < 0) continue;
+      let seq = '';
+      for (let i = at + 1; i < rd.coord.length && rd.coord[i] === NO_COORD; i++) {
+        const b = String(rd.p1[i]).toUpperCase();
+        seq += /^[ACGT]$/.test(b) ? b : 'N';
       }
-      const af = +(ratioPct / 100).toFixed(3);
-      let gt = '0/0';
-      if (af >= 0.85) gt = '1/1';
-      else if (af >= 0.15) gt = '0/1';
-      return `${gt}:${af}:${baseCall || '.'}`;
+      if (seq) insSeqOf.set(s.id, seq);
+    }
+    for (const seq of new Set(insSeqOf.values())) addAllele({ kind: 'INS', seq, n: seq.length });
+    // a sequenced insertion supersedes a symbolic one of the same length
+    for (let k = alleles.length - 1; k >= 0; k--) {
+      const a = alleles[k];
+      if (a.kind === 'INS' && a.seq === null && alleles.some((x) => x.kind === 'INS' && x.seq !== null && x.n === a.n)) {
+        alleles.splice(k, 1);
+      }
+    }
+    if (alleles.length === 0) alleles.push({ kind: 'SNP', base: 'N' });
+
+    // ---- 2. REF / ALT strings over a common span
+    const delAlleles = alleles.filter((a): a is Extract<VcfAllele, { kind: 'DEL' }> => a.kind === 'DEL');
+    const maxDel = delAlleles.reduce((m, a) => Math.max(m, a.n), 0);
+    let S = delAlleles.length > 0 ? P - 1 : P; // deletions need the preceding anchor base
+    const E = P + Math.max(maxDel, 1) - 1;
+    let refStr = refSpan(S, E);
+    let altStrs = alleles.map((a) => {
+      if (a.kind === 'SNP') return refSpan(S, P - 1) + a.base + refSpan(P + 1, E);
+      if (a.kind === 'DEL') return refSpan(S, P - 1) + refSpan(P + a.n, E);
+      if (a.seq === null) return '<INS>';
+      return refSpan(S, P) + a.seq + refSpan(P + 1, E);
     });
 
+    // ---- 3. left-align a single real indel (bcftools norm convention)
+    const lone = altStrs.length === 1 && alleles[0].kind !== 'SNP' && altStrs[0] !== '<INS>';
+    if (lone) {
+      let pos = S;
+      let r = refStr;
+      let a = altStrs[0];
+      for (;;) {
+        if (pos - 1 < vr.cmin) break;
+        if (r.length === 0 || a.length === 0) break;
+        if (r[r.length - 1] !== a[a.length - 1] || r[r.length - 1] === 'N') break;
+        const prev = refBase(pos - 1);
+        r = prev + r.slice(0, -1);
+        a = prev + a.slice(0, -1);
+        pos -= 1;
+      }
+      S = pos;
+      refStr = r;
+      altStrs = [a];
+    }
+
+    // ---- 4. per-sample allele fractions -> genotype with the sample's ploidy
+    const symbolicLens = alleles
+      .filter((a): a is Extract<VcfAllele, { kind: 'INS' }> => a.kind === 'INS' && a.seq === null)
+      .map((a) => a.n);
+    const snpIdx = alleles.map((a, k) => (a.kind === 'SNP' ? k : -1)).filter((k) => k >= 0);
+
+    const formatFields = activeSamples.map((s) => {
+      const ploidy = Math.max(1, Math.round(s.ploidy ?? 2));
+      const missingGt = Array(ploidy).fill('.').join('/');
+      const called = vr.baseMatrix[s.id]?.[idx] || '';
+      const ratio = site.ratios?.[s.id];
+      const hasRatio = ratio !== undefined && Number.isFinite(ratio);
+      // Same tolerance (12 bp) as the event grouping in the variant caller: the breakpoint of a mixed indel
+      // moves by a few bases between samples when the indel sits in a repeat.
+      const evFor = (k: number) =>
+        (vr.events || [])
+          .filter((e) => e.sampleId === s.id && e.k === k && Math.abs(e.bp - P) <= 12)
+          .sort((x, y) => Math.abs(x.bp - P) - Math.abs(y.bp - P))[0];
+
+      const fr: (number | null)[] = alleles.map(() => 0);
+      alleles.forEach((a, k) => {
+        if (a.kind === 'DEL') {
+          const ev = evFor(a.n);
+          // explicit deletion in the called bases and no competing allele detected -> the deletion carries
+          // (almost) all of the signal; with a competing allele the measured fraction is used
+          fr[k] = ev ? ev.frac : called === '-' ? 1 : 0;
+        } else if (a.kind === 'INS') {
+          const ev = evFor(-a.n);
+          const own = insSeqOf.get(s.id);
+          if (ev) fr[k] = ev.frac;
+          else if (own !== undefined && (a.seq === own || (a.seq === null && a.n === own.length))) fr[k] = 1;
+          else fr[k] = 0;
+        }
+      });
+      if (snpIdx.length > 0) {
+        if (hasRatio) {
+          const byCall = snpIdx.find((k) => (alleles[k] as any).base === called);
+          const byMinor = snpIdx.find((k) => (alleles[k] as any).base === site.minorAlleles?.[s.id]);
+          fr[byCall ?? byMinor ?? snpIdx[0]] = ratio / 100;
+        } else if (called && called !== ref0) {
+          const k = snpIdx.find((q) => (alleles[q] as any).base === called);
+          if (k !== undefined) fr[k] = 1;
+        }
+      }
+
+      const noData = !called && !hasRatio && fr.every((x) => x === 0);
+      if (noData || fr.some((x) => x === null)) {
+        const afMiss = alleles.map((_, k) => (fr[k] === null ? '.' : String(+(fr[k] as number).toFixed(3))));
+        return `${missingGt}:${noData ? alleles.map(() => '.').join(',') : afMiss.join(',')}`;
+      }
+      let f = (fr as number[]).map((x) => Math.min(1, Math.max(0, x)));
+      const sum = f.reduce((x, y) => x + y, 0);
+      if (sum > 1) f = f.map((x) => x / sum);
+      const raw = f.map((x) => x * ploidy);
+      const dose = raw.map((x) => Math.round(x));
+      let tot = dose.reduce((x, y) => x + y, 0);
+      while (tot > ploidy) {
+        // drop the dose whose rounding went up the most
+        let w = -1, worst = -Infinity;
+        dose.forEach((d, k) => { if (d > 0 && d - raw[k] > worst) { worst = d - raw[k]; w = k; } });
+        dose[w]--; tot--;
+      }
+      const gt: number[] = [];
+      for (let q = 0; q < ploidy - tot; q++) gt.push(0);
+      dose.forEach((d, k) => { for (let q = 0; q < d; q++) gt.push(k + 1); });
+      return `${gt.join('/')}:${f.map((x) => +x.toFixed(3)).join(',')}`;
+    });
+
+    const rawMaxMaf = Number(site.maxRatio ?? site.maxMaf ?? site.max_maf ?? 0);
+    const infoParts = [
+      `TYPE=${site.type || 'SNP'}`,
+      `DP=${Number(site.readsCount ?? site.cov ?? 0)}`,
+      `NDIFF=${Number(site.differCount ?? site.nDiff ?? 0)}`,
+      `NMULTI=${Number(site.multiCount ?? site.nMulti ?? 0)}`,
+      `MAXAF=${Number.isFinite(rawMaxMaf) ? +(rawMaxMaf / 100).toFixed(3) : 0}`,
+    ];
+    if (symbolicLens.length > 0) infoParts.push('SVTYPE=INS', `SVLEN=${symbolicLens.join(',')}`, 'IMPRECISE');
+
     lines.push(
-      [
-        contig,
-        String(pos),
-        '.',
-        refAllele,
-        altAllele,
-        '.',
-        'PASS',
-        info,
-        'GT:AF:BC',
-        ...formatFields,
-      ].join('\t')
+      [contig, String(S), '.', refStr, altStrs.join(','), '.', 'PASS', infoParts.join(';'), 'GT:AF', ...formatFields].join('\t')
     );
   }
 

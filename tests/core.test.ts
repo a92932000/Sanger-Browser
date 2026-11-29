@@ -5,6 +5,7 @@ import { parseTraceBuffer } from '../src/core/traceFile';
 import { alignAllReads, parseFastaReference } from '../src/core/aligner';
 import { callVariants } from '../src/core/variantCaller';
 import { NO_COORD } from '../src/types/sanger';
+import { generateVcfContent } from '../src/utils/localDbAndVcf';
 import { deduplicateIncomingFiles } from '../src/utils/fileDeduplicator';
 
 const S = (id: string) => ({ id, file: id, name: id, use: true, sel: false, ctl: false, ploidy: 2, ploidyEst: null } as any);
@@ -117,5 +118,192 @@ describe('Phred / alignment-evidence handling', () => {
     const al = alignAllReads(cores, parseFastaReference(fa(ref.slice(100, 400))));
     expect(al.reads.a.alnStart).toBeGreaterThanOrEqual(55); // ~60 bases hang off the reference start
     expect(al.reads.a.coord[al.reads.a.alnStart]).toBe(1);
+  });
+});
+
+describe('mixed (partial) deletion seen from both sides is reported as one consistent event', () => {
+  // 5 bp deletion allele at ref idx 300..304 in a mixed template.
+  // normal-major reads: called bases = normal allele, 33% of signal = deleted allele
+  // deleted-major reads: called bases = deleted allele (explicit gap on alignment), 46% = normal allele
+  const K = 5, POS = 300;
+  const normal = ref;
+  const deleted = ref.slice(0, POS) + ref.slice(POS + K);
+  const mkNormalMajor = (from: number, to: number, f: number) => {
+    const sec: Record<number, [string, number]> = {};
+    for (let i = from; i < to; i++) if (i >= POS && i + K < ref.length && normal[i + K] !== normal[i]) sec[i - from] = [normal[i + K], f];
+    return makeAb1(normal.slice(from, to), sec);
+  };
+  const mkDeletedMajor = (from: number, to: number, f: number) => {
+    const sec: Record<number, [string, number]> = {};
+    for (let i = from; i < to; i++) if (i >= POS && deleted[i] !== normal[i]) sec[i - from] = [normal[i], f];
+    return makeAb1(deleted.slice(from, to), sec);
+  };
+  it('reference axis: all samples -> one DEL event at the same breakpoint', () => {
+    const cores = Object.fromEntries(
+      Object.entries({ n1: mkNormalMajor(150, 450, 0.33), n2: mkNormalMajor(155, 455, 0.33), d1: mkDeletedMajor(150, 445, 0.46), d2: mkDeletedMajor(152, 447, 0.46) })
+        .map(([k, v]) => [k, parseTraceBuffer(v, k, k + '.ab1')])
+    );
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    const vr = callVariants(al, Object.keys(cores).map(S), settings);
+    expect(vr.events.length).toBeGreaterThanOrEqual(3);
+    for (const e of vr.events) {
+      expect(e.k).toBe(K);
+      expect(Math.abs(e.bp - (POS + 1))).toBeLessThanOrEqual(2);
+    }
+    const deletedFrac = vr.events.filter((e) => e.sampleId.startsWith('d')).map((e) => e.frac);
+    const normalFrac = vr.events.filter((e) => e.sampleId.startsWith('n')).map((e) => e.frac);
+    for (const f of deletedFrac) expect(f).toBeGreaterThan(0.45);   // deleted allele is the major one
+    for (const f of normalFrac) expect(f).toBeLessThan(0.45);       // deleted allele is the minor one
+    expect(vr.sites.filter((s) => s.type === 'DEL').length).toBe(1);
+  });
+});
+
+describe('VCF export', () => {
+  const vcfRecords = (txt: string) =>
+    txt.split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split('\t'));
+
+  it('every REF equals the reference at POS (deletion is anchored on the preceding base)', () => {
+    const mut = ref.slice(0, 300) + ref.slice(303); // 3 bp deletion of ref idx 300..302
+    const cores = load({ a: mut.slice(150, 440), b: mut.slice(160, 450) });
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    const vr = callVariants(al, ['a', 'b'].map(S), settings);
+    const vcf = generateVcfContent({
+      variantResult: vr, samples: ['a', 'b'].map(S), reads: al.reads, chromName: 'ref', hasRef: true, refLength: ref.length,
+    });
+    const recs = vcfRecords(vcf);
+    expect(recs.length).toBeGreaterThan(0);
+    for (const r of recs) {
+      const pos = Number(r[1]);
+      expect(ref.slice(pos - 1, pos - 1 + r[3].length)).toBe(r[3]);
+    }
+    const del = recs.find((r) => r[7].includes('TYPE=DEL'))!;
+    expect(del[1]).toBe('300');          // anchor base = ref idx 299 -> 1-based 300; first deleted base is 301
+    expect(del[3]).toBe(ref.slice(299, 303));
+    expect(del[4]).toBe(ref[299]);
+    expect(Number(/DP=(\d+)/.exec(del[7])![1])).toBeGreaterThan(0); // INFO used to be all zeros
+  });
+  it('contig length is omitted when POS lies outside the declared length (genomic coordinates)', () => {
+    const cores = load({ a: ref.slice(150, 450), b: ref.slice(160, 460) });
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    const vr = callVariants(al, ['a', 'b'].map(S), settings);
+    const fake = { ...vr, sites: [{ pos: 211329, ref: 'A', alt: 'G', type: 'SNP', readsCount: 2, differCount: 1, multiCount: 0, maxRatio: 0, callsSummary: '', ratios: {}, minorAlleles: {}, genotypes: {} }] } as any;
+    const txt = generateVcfContent({ variantResult: fake, samples: ['a', 'b'].map(S), reads: al.reads, chromName: 'chr10.2', hasRef: true, refLength: 377 });
+    expect(txt).toContain('##contig=<ID=chr10.2>');
+    expect(txt).not.toContain('length=377');
+  });
+});
+
+describe('VCF export: INS sequence, GT with sample ploidy, no BC', () => {
+  const recs = (txt: string) => txt.split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split('\t'));
+  const make = (cores: any, samples: any[]) => {
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    const vr = callVariants(al, samples, settings);
+    return generateVcfContent({ variantResult: vr, samples, reads: al.reads, chromName: 'ref', hasRef: true, refLength: ref.length });
+  };
+  const hap = (pos: number, r: string, a: string) => ref.slice(0, pos - 1) + a + ref.slice(pos - 1 + r.length);
+  const S3 = (id: string, ploidy = 3) => ({ ...S(id), ploidy });
+
+  it('2 bp insertion is written with its real sequence; applying it to the reference gives the mutant', () => {
+    const mut = ref.slice(0, 301) + 'GT' + ref.slice(301);
+    const txt = make(load({ a: mut.slice(150, 440), b: mut.slice(160, 450) }), [S3('a'), S3('b')]);
+    const r = recs(txt).find((x) => x[7].includes('TYPE=INS'))!;
+    expect(r[4]).not.toContain('<');
+    expect(hap(Number(r[1]), r[3], r[4])).toBe(mut);
+    expect(txt).not.toContain('BC');
+    expect(r[8]).toBe('GT:AF');
+    expect(r.slice(9).map((c) => c.split(':')[0])).toEqual(['1/1/1', '1/1/1']); // homozygous insertion, triploid
+  });
+
+  it('insertion inside a homopolymer is left-aligned and still rebuilds the mutant', () => {
+    const r2 = ref.slice(0, 296) + 'GTTTTC' + ref.slice(302);
+    const mut = r2.slice(0, 299) + 'T' + r2.slice(299);
+    const cores = load({ a: mut.slice(150, 440), b: mut.slice(160, 450) });
+    const al = alignAllReads(cores, parseFastaReference(fa(r2)));
+    const vr = callVariants(al, [S('a'), S('b')], settings);
+    const txt = generateVcfContent({ variantResult: vr, samples: [S('a'), S('b')], reads: al.reads, chromName: 'ref', hasRef: true, refLength: r2.length });
+    const r = recs(txt).find((x) => x[7].includes('TYPE=INS'))!;
+    expect(Number(r[1])).toBe(297);                       // anchored on the G before the T run
+    expect(r2.slice(0, Number(r[1]) - 1) + r[4] + r2.slice(Number(r[1]) - 1 + r[3].length)).toBe(mut);
+  });
+
+  it('mixed insertion seen from both sides: one record, real sequence, fractions ~1/3 and ~1/2 -> 0/0/1 and 0/1/1', () => {
+    const K = 3, POS = 300, ins = 'ACG';
+    const normal = ref;
+    const insAllele = ref.slice(0, POS) + ins + ref.slice(POS);
+    const mkN = (from: number, to: number, f: number) => {          // normal allele major, 33 % insertion allele underneath
+      const sec: Record<number, [string, number]> = {};
+      for (let i = from; i < to; i++) if (i >= POS && insAllele[i] !== normal[i]) sec[i - from] = [insAllele[i], f];
+      return makeAb1(normal.slice(from, to), sec);
+    };
+    const mkI = (from: number, to: number, f: number) => {          // insertion allele major, 46 % normal underneath
+      const sec: Record<number, [string, number]> = {};
+      for (let i = from; i < to; i++) if (i >= POS && insAllele[i] !== normal[i]) sec[i - from] = [normal[i], f];
+      return makeAb1(insAllele.slice(from, to), sec);
+    };
+    const cores = Object.fromEntries(
+      Object.entries({ n1: mkN(150, 450, 0.33), n2: mkN(155, 455, 0.33), i1: mkI(150, 455, 0.46), i2: mkI(152, 457, 0.46) })
+        .map(([k, v]) => [k, parseTraceBuffer(v, k, k + '.ab1')])
+    );
+    const samples = Object.keys(cores).map((k) => S3(k));
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    const vr = callVariants(al, samples, settings);
+    const txt = generateVcfContent({ variantResult: vr, samples, reads: al.reads, chromName: 'ref', hasRef: true, refLength: ref.length });
+    const rows = recs(txt).filter((x) => x[7].includes('INS') || x[4].length > x[3].length);
+    expect(rows.length).toBe(1);
+    const r = rows[0];
+    expect(r[4]).not.toContain('<');
+    expect(ref.slice(0, Number(r[1]) - 1) + r[4] + ref.slice(Number(r[1]) - 1 + r[3].length)).toBe(insAllele);
+    const gt = r.slice(9).map((c) => c.split(':')[0]);
+    expect(gt.slice(0, 2)).toEqual(['0/0/1', '0/0/1']);  // insertion is the minor allele (~1/3)
+    expect(gt.slice(2)).toEqual(['0/1/1', '0/1/1']);     // insertion is the major allele (~1/2)
+  });
+
+  it('deletion also reconstructs the mutant (left-aligned, anchored)', () => {
+    const mut = ref.slice(0, 300) + ref.slice(303);
+    const txt = make(load({ a: mut.slice(150, 440), b: mut.slice(160, 450) }), [S3('a'), S3('b')]);
+    const r = recs(txt).find((x) => x[7].includes('TYPE=DEL'))!;
+    expect(hap(Number(r[1]), r[3], r[4])).toBe(mut);
+  });
+
+  it('triploid genotypes from signal ratio x ploidy; ploidy 2 and 4 samples use their own ploidy; no data => missing', () => {
+    const r0 = ref[300];
+    const a0 = r0 === 'A' ? 'G' : 'A';
+    const base = (b: string) => ref.slice(0, 300) + b + ref.slice(301);
+    const sl = (s: string) => s.slice(150, 450);
+    const mk = (b: string, sec?: [string, number]) => parseTraceBuffer(makeAb1(sl(base(b)), sec ? { 150: sec } : {}), 'x', 'x.ab1');
+    const cores: any = {
+      p0: mk(r0),                    // 0 % alt
+      p1: mk(r0, [a0, 0.33]),        // 33 % alt
+      p2: mk(a0, [r0, 0.33]),        // 67 % alt
+      p3: mk(a0),                    // 100 % alt
+      d2: mk(r0, [a0, 0.5]),         // ploidy 2, 50 %
+      q4: mk(r0, [a0, 0.5]),         // ploidy 4, 50 %
+      x: parseTraceBuffer(makeAb1(ref.slice(0, 200)), 'x', 'x.ab1'), // does not cover the site
+    };
+    const samples = [S3('p0'), S3('p1'), S3('p2'), S3('p3'), S3('d2', 2), S3('q4', 4), S3('x')];
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    const vr = callVariants(al, samples, settings);
+    const txt = generateVcfContent({ variantResult: vr, samples, reads: al.reads, chromName: 'ref', hasRef: true, refLength: ref.length });
+    const row = recs(txt).find((x) => x[1] === '301')!;
+    const gt = row.slice(9).map((c) => c.split(':')[0]);
+    expect(gt).toEqual(['0/0/0', '0/0/1', '0/1/1', '1/1/1', '0/1', '0/0/1/1', '././.']);
+    const afs = row.slice(9, 13).map((c) => Number(c.split(':')[1]));
+    expect(afs[0]).toBeLessThan(0.05);
+    expect(afs[1]).toBeGreaterThan(0.28); expect(afs[1]).toBeLessThan(0.38);
+    expect(afs[3]).toBeGreaterThan(0.95);
+  });
+
+  it('SNP + deletion at one site (MIX): multi-allelic record whose alleles rebuild both mutants', () => {
+    const del = ref.slice(0, 300) + ref.slice(301);
+    const snp = ref.slice(0, 300) + (ref[300] === 'A' ? 'G' : 'A') + ref.slice(301);
+    const txt = make(
+      load({ d1: del.slice(150, 440), d2: del.slice(160, 450), s1: snp.slice(150, 450), s2: snp.slice(160, 450) }),
+      ['d1', 'd2', 's1', 's2'].map((i) => S3(i))
+    );
+    const r = recs(txt).find((x) => x[7].includes('TYPE=MIX'))!;
+    const haps = new Set(r[4].split(',').map((a) => hap(Number(r[1]), r[3], a)));
+    expect(haps.has(del)).toBe(true);
+    expect(haps.has(snp)).toBe(true);
+    for (const c of r.slice(9)) expect(c.split(':')[0].split('/').length).toBe(3);
   });
 });
