@@ -1,3 +1,4 @@
+import { formatDefaultProjectName } from './utils/projectName';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   registerWorkerDispatcher,
@@ -8,6 +9,8 @@ import {
 import { LocalDatabaseModal } from './components/LocalDatabaseModal';
 import { StartupWizardModal } from './components/StartupWizardModal';
 import { AppHeader } from './components/AppHeader';
+import { WorkspaceHome } from './components/WorkspaceHome';
+import { WorkspacePanel } from './components/WorkspacePanel';
 import { SettingTabView } from './components/SettingTabView';
 import { SamplesTabView } from './components/SamplesTabView';
 import { OverviewBar } from './components/OverviewBar';
@@ -32,12 +35,45 @@ import {
   toPersistedSamples,
   PersistedSessionRecord,
 } from './utils/sessionPersistence';
-import { bindDirectoryForNotes } from './utils/noteStorage';
+import { bindDirectoryForNotes, mergeSampleNotes } from './utils/noteStorage';
+import {
+  buildProjectPayload,
+  deleteRecentProject,
+  exportProjectToDisk,
+  listRecentProjects,
+  parseProjectJsonText,
+  RecentProjectEntry,
+  SangerProjectFileV1,
+  upsertRecentProject,
+} from './utils/projectStorage';
+import { ViewAllWorkspaceItemsModal } from './components/ViewAllWorkspaceItemsModal';
+import {
+  deleteRecentBookmark,
+  exportBookmarkToDisk,
+  listRecentBookmarks,
+  parseBookmarkJsonText,
+  RecentBookmarkEntry,
+  SangerBookmarkFileV1,
+  upsertRecentBookmark,
+} from './utils/bookmarkStorage';
+import { CreateBookmarkModal } from './components/CreateBookmarkModal';
+import { ToastContainer } from './components/ToastContainer';
+import { showToast } from './utils/toast';
 import './styles.css';
 
 export const App: React.FC = () => {
-  const [wizardOpen, setWizardOpen] = useState(true);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const [dbModalOpen, setDbModalOpen] = useState(false);
+  const [recoveredSnapshot, setRecoveredSnapshot] = useState<PersistedSessionRecord | null>(null);
+  const [projectId, setProjectId] = useState<string>(() => `proj_${Date.now()}`);
+  const [projectName, setProjectName] = useState<string>(formatDefaultProjectName());
+  const [projectCreatedAt, setProjectCreatedAt] = useState<string>(() => new Date().toISOString());
+  const [recentProjects, setRecentProjects] = useState<RecentProjectEntry[]>([]);
+  const [recentBookmarks, setRecentBookmarks] = useState<RecentBookmarkEntry[]>([]);
+  const [bookmarkModalOpen, setBookmarkModalOpen] = useState(false);
+  const [editingBookmark, setEditingBookmark] = useState<RecentBookmarkEntry | null>(null);
+  const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
+  const [viewAllModalMode, setViewAllModalMode] = useState<'projects' | 'bookmarks' | null>(null);
   const workerRef = useRef<Worker | null>(null);
 
   // Maps sampleId -> original file size and optional FileSystemFileHandle for deduplication & persistence
@@ -69,6 +105,7 @@ export const App: React.FC = () => {
     settings,
     variantResult,
     primerHits,
+    recoveryBanner,
     isProcessing,
     progressText,
     errors,
@@ -93,10 +130,12 @@ export const App: React.FC = () => {
   } = useAnalysisStore();
 
   const {
+    workspaceView,
     activeTab,
     center,
     span,
     showAnnot,
+    setWorkspaceView,
     setActiveTab,
     setViewport,
     panBy,
@@ -123,6 +162,8 @@ export const App: React.FC = () => {
         samples: toPersistedSamples(samples, sampleHandlesRef.current),
         dbRootHandle: dbRootHandleRef.current,
         localDirHandle: localDirHandleRef.current,
+      }).then(() => {
+        setLastSavedAt(Date.now());
       });
     }, 400);
     return () => window.clearTimeout(timer);
@@ -141,10 +182,16 @@ export const App: React.FC = () => {
     samples,
   ]);
 
-  // Check IndexedDB on startup (F5 reload recovery)
+  // Load recent projects & check IndexedDB on startup (F5 reload recovery)
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      const [recents, bms] = await Promise.all([listRecentProjects(), listRecentBookmarks()]);
+      if (!cancelled) {
+        setRecentProjects(recents);
+        setRecentBookmarks(bms);
+      }
+
       const saved = await loadSessionFromIndexedDb();
       if (cancelled || !saved || saved.sourceMode === 'none') return;
       if (saved.sourceMode === 'local' && (!saved.samples || saved.samples.length === 0)) {
@@ -153,70 +200,7 @@ export const App: React.FC = () => {
       }
 
       recoveredRecordRef.current = saved;
-      setWizardOpen(false);
-      setActiveTab('samples');
-      setSourceMode(saved.sourceMode, saved.activeDatasetLabel);
-      setGlobalPloidy(saved.globalPloidy);
-      updateAnalysisSettings(saved.settings);
-      setViewport(saved.viewRange.center, saved.viewRange.span);
-
-      if (saved.rawFastaText) {
-        setRawFastaText(saved.rawFastaText);
-        const entries = parseMultiFastaEntries(saved.rawFastaText);
-        setFastaCatalog(entries, saved.selectedFastaId, saved.fastaFileName);
-      }
-
-      if (saved.dbRootHandle) dbRootHandleRef.current = saved.dbRootHandle;
-      if (saved.localDirHandle) localDirHandleRef.current = saved.localDirHandle;
-
-      const restoredMetas: SampleMeta[] = saved.samples.map((sp) => {
-        if (sp.fileHandle) sampleHandlesRef.current[sp.id] = sp.fileHandle;
-        return {
-          id: sp.id,
-          file: sp.file,
-          name: sp.name,
-          use: sp.use,
-          sel: false,
-          ctl: sp.ctl,
-          ploidy: sp.ploidy,
-          ploidyEst: sp.ploidyEst,
-          relativePath: sp.relativePath,
-          contentHash: sp.contentHash,
-          missingFile: !sp.fileHandle && saved.sourceMode === 'local',
-        };
-      });
-
-      if (restoredMetas.length > 0) {
-        useAnalysisStore.setState({ samples: restoredMetas });
-      }
-
-      // Check handle permissions
-      if (saved.sourceMode === 'database' && saved.dbRootHandle) {
-        const perm = await checkHandlePermission(saved.dbRootHandle);
-        if (perm === 'granted') {
-          await executeSessionRecovery(saved);
-        } else {
-          setRecoveryBanner(
-            `Session restored (${saved.activeDatasetLabel || 'Database'}). Click "Restore Folder / File Access" to reload trace waveforms.`
-          );
-        }
-      } else if (saved.sourceMode === 'local') {
-        const handleList = saved.samples.map((s) => s.fileHandle).filter(Boolean) as FileSystemFileHandle[];
-        if (handleList.length > 0) {
-          const perm = await checkHandlePermission(handleList[0]);
-          if (perm === 'granted') {
-            await executeSessionRecovery(saved);
-          } else {
-            setRecoveryBanner(
-              `Previous session metadata restored (${saved.samples.length} sample(s)). Click "Restore Folder / File Access" to re-authorize local files.`
-            );
-          }
-        } else if (saved.samples.length > 0) {
-          setRecoveryBanner(
-            `Previous session settings & notes restored (${saved.samples.length} sample(s)). Re-select original .ab1 files to reload trace waveforms.`
-          );
-        }
-      }
+      setRecoveredSnapshot(saved);
     })();
     return () => {
       cancelled = true;
@@ -224,6 +208,44 @@ export const App: React.FC = () => {
   }, []);
 
   const executeSessionRecovery = async (record: PersistedSessionRecord) => {
+    setRecoveredSnapshot(null);
+    setWorkspaceView('analysis');
+    setActiveTab('samples');
+    setSourceMode(record.sourceMode, record.activeDatasetLabel);
+    setGlobalPloidy(record.globalPloidy);
+    updateAnalysisSettings(record.settings);
+    setViewport(record.viewRange.center, record.viewRange.span);
+
+    if (record.rawFastaText) {
+      setRawFastaText(record.rawFastaText);
+      const entries = parseMultiFastaEntries(record.rawFastaText);
+      setFastaCatalog(entries, record.selectedFastaId, record.fastaFileName);
+    }
+
+    if (record.dbRootHandle) dbRootHandleRef.current = record.dbRootHandle;
+    if (record.localDirHandle) localDirHandleRef.current = record.localDirHandle;
+
+    const restoredMetas: SampleMeta[] = record.samples.map((sp) => {
+      if (sp.fileHandle) sampleHandlesRef.current[sp.id] = sp.fileHandle;
+      return {
+        id: sp.id,
+        file: sp.file,
+        name: sp.name,
+        use: sp.use,
+        sel: false,
+        ctl: sp.ctl,
+        ploidy: sp.ploidy,
+        ploidyEst: sp.ploidyEst,
+        relativePath: sp.relativePath,
+        contentHash: sp.contentHash,
+        missingFile: !sp.fileHandle && record.sourceMode === 'local',
+      };
+    });
+
+    if (restoredMetas.length > 0) {
+      useAnalysisStore.setState({ samples: restoredMetas });
+    }
+
     setRecoveryBanner(null);
     if (record.sourceMode === 'database' && record.dbRootHandle) {
       try {
@@ -471,7 +493,7 @@ export const App: React.FC = () => {
         setVariantResultOnly(msg.variantResult);
       } else if (msg.type === 'ERROR') {
         setProcessing(false, '');
-        alert(`Error: ${msg.message}`);
+        showToast(`Analysis error: ${msg.message}`, 'error', 6000);
       }
     };
 
@@ -508,11 +530,20 @@ export const App: React.FC = () => {
 
         if (dedup.skippedDuplicateCount > 0) {
           console.info(dedup.skippedMessages.join('\n'));
+          if (dedup.accepted.length > 0) {
+            showToast(
+              `Loaded ${dedup.accepted.length} file(s); skipped ${dedup.skippedDuplicateCount} duplicate(s).`,
+              'info'
+            );
+          }
         }
 
         if (dedup.accepted.length === 0) {
           if (dedup.skippedDuplicateCount > 0) {
-            alert(`All ${dedup.skippedDuplicateCount} selected file(s) are already loaded (identical path or SHA-256 content).`);
+            showToast(
+              `All ${dedup.skippedDuplicateCount} selected file(s) are already loaded (identical path or SHA-256).`,
+              'info'
+            );
           }
           return;
         }
@@ -762,6 +793,51 @@ export const App: React.FC = () => {
     await dispatchAb1FilesToStore(ab1s, overrideRef, { append: shouldAppend });
   };
 
+  // H-03: Actionable missing-file reconnection helpers for loaded/transferred projects
+  const handleReconnectMissingFiles = () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = '.ab1,.abi,.scf';
+    input.onchange = async () => {
+      const list = Array.from(input.files || []).filter((f) => /\.(ab1|abi|scf)$/i.test(f.name));
+      if (list.length === 0) return;
+      await handleAddLocalFiles(list);
+      const remaining = useAnalysisStore.getState().samples.filter((s) => s.missingFile).length;
+      if (remaining > 0) {
+        setRecoveryBanner(
+          `Reconnected ${list.length} file(s). ${remaining} trace file(s) still missing.`
+        );
+      }
+    };
+    input.click();
+  };
+
+  const handleReconnectMissingFolder = async () => {
+    const ok = await handleAddLocalFolder();
+    if (ok) {
+      const remaining = useAnalysisStore.getState().samples.filter((s) => s.missingFile).length;
+      if (remaining > 0) {
+        setRecoveryBanner(`${remaining} trace file(s) still missing after folder scan.`);
+      }
+      return;
+    }
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    (input as any).webkitdirectory = true;
+    input.onchange = async () => {
+      const list = Array.from(input.files || []);
+      if (list.length === 0) return;
+      await handleAddLocalFolderFallback(list);
+      const remaining = useAnalysisStore.getState().samples.filter((s) => s.missingFile).length;
+      if (remaining > 0) {
+        setRecoveryBanner(`${remaining} trace file(s) still missing after folder scan.`);
+      }
+    };
+    input.click();
+  };
+
   const handleRemoveSelectedSamples = (ids: string[]) => {
     if (ids.length === 0) return;
     ids.forEach((id) => {
@@ -811,7 +887,7 @@ export const App: React.FC = () => {
       }
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
-        alert(err?.message || 'Unable to scan database folder.');
+        showToast(err?.message || 'Unable to scan database folder.', 'error');
       }
     }
   };
@@ -865,8 +941,722 @@ export const App: React.FC = () => {
     setRecoveryBanner(null);
     void clearSessionFromIndexedDb();
     resetSession();
+    setWorkspaceView('analysis');
     setActiveTab('chromatogram');
     setWizardOpen(true);
+  };
+
+  const refreshRecentProjectsList = async () => {
+    const [projList, bmList] = await Promise.all([listRecentProjects(), listRecentBookmarks()]);
+    setRecentProjects(projList);
+    setRecentBookmarks(bmList);
+  };
+
+  const getCurrentVariantSummary = (): string | null => {
+    if (!variantResult || variantResult.sites.length === 0) return null;
+    const exact = variantResult.sites.find((s) => s.pos === center);
+    if (exact) return `${exact.ref}>${exact.alt} [${exact.type}]`;
+    const nearby = variantResult.sites.find((s) => Math.abs(s.pos - center) <= 2);
+    return nearby ? `${nearby.ref}>${nearby.alt} [${nearby.type}]` : null;
+  };
+
+  const handleSaveBookmark = async (params: {
+    title: string;
+    note: string;
+    exportToFile: boolean;
+    updateLocusToCurrent?: boolean;
+    editingBookmarkId?: string;
+  }) => {
+    const st = useAnalysisStore.getState();
+    const disp = useDisplayStore.getState();
+
+    if (params.editingBookmarkId) {
+      const existing = recentBookmarks.find((b) => b.bookmarkId === params.editingBookmarkId);
+      if (existing) {
+        const targetTab: ActiveTab =
+          disp.activeTab === 'samples' || disp.activeTab === 'setting'
+            ? 'chromatogram'
+            : disp.activeTab;
+
+        const nextSnapshot: SangerBookmarkFileV1 = params.updateLocusToCurrent
+          ? {
+              ...existing.snapshot,
+              title: params.title,
+              note: params.note,
+              locus: {
+                chrom: st.alignment?.chrom || st.variantResult?.chrom || null,
+                pos: disp.center,
+                span: disp.span,
+                activeTab: targetTab,
+                variantSummary: getCurrentVariantSummary(),
+              },
+              projectSnapshot: buildProjectPayload({
+                projectId,
+                projectName,
+                createdAt: projectCreatedAt,
+                sourceMode: st.sourceMode,
+                activeDatasetId: st.activeDatasetId,
+                activeDatasetLabel: st.activeDatasetLabel,
+                globalPloidy: st.globalPloidy ?? 2,
+                fastaFileName: st.fastaName,
+                rawFastaText: st.rawFastaText,
+                selectedFastaId: st.selectedFastaId,
+                analysisSettings: st.settings,
+                displaySettings: disp,
+                samples: st.samples,
+              }),
+            }
+          : {
+              ...existing.snapshot,
+              title: params.title,
+              note: params.note,
+            };
+
+        await upsertRecentBookmark({
+          ...existing,
+          title: params.title,
+          note: params.note,
+          chrom: nextSnapshot.locus.chrom,
+          pos: nextSnapshot.locus.pos,
+          span: nextSnapshot.locus.span,
+          activeTab: nextSnapshot.locus.activeTab,
+          variantSummary: nextSnapshot.locus.variantSummary,
+          snapshot: nextSnapshot,
+        });
+        await refreshRecentProjectsList();
+
+        if (params.exportToFile) {
+          try {
+            await exportBookmarkToDisk(nextSnapshot);
+            showToast('Bookmark updated & exported to JSON.', 'success');
+          } catch (err: any) {
+            if (err?.name !== 'AbortError') {
+              showToast(err?.message || 'Failed to export bookmark file.', 'error');
+            }
+          }
+        } else {
+          showToast('Bookmark updated.', 'success');
+        }
+        return;
+      }
+    }
+    const projSnapshot = buildProjectPayload({
+      projectId,
+      projectName,
+      createdAt: projectCreatedAt,
+      sourceMode: st.sourceMode,
+      activeDatasetId: st.activeDatasetId,
+      activeDatasetLabel: st.activeDatasetLabel,
+      globalPloidy: st.globalPloidy ?? 2,
+      fastaFileName: st.fastaName,
+      rawFastaText: st.rawFastaText,
+      selectedFastaId: st.selectedFastaId,
+      analysisSettings: st.settings,
+      displaySettings: disp,
+      samples: st.samples,
+    });
+
+    const targetTab: ActiveTab =
+      disp.activeTab === 'samples' || disp.activeTab === 'setting'
+        ? 'chromatogram'
+        : disp.activeTab;
+
+    const varSummary = getCurrentVariantSummary();
+    const bmId = `bm_${Date.now()}`;
+    const bmPayload: SangerBookmarkFileV1 = {
+      format: 'sanger-browser-bookmark',
+      version: 1,
+      bookmarkId: bmId,
+      title: params.title,
+      note: params.note,
+      createdAt: new Date().toISOString(),
+      projectId: projSnapshot.projectId,
+      projectName: projSnapshot.projectName,
+      locus: {
+        chrom: st.alignment?.chrom || st.variantResult?.chrom || null,
+        pos: disp.center,
+        span: disp.span,
+        activeTab: targetTab,
+        variantSummary: varSummary,
+      },
+      projectSnapshot: projSnapshot,
+    };
+
+    await upsertRecentBookmark({
+      bookmarkId: bmId,
+      title: bmPayload.title,
+      note: bmPayload.note,
+      createdAt: Date.now(),
+      projectId: bmPayload.projectId,
+      projectName: bmPayload.projectName,
+      chrom: bmPayload.locus.chrom,
+      pos: bmPayload.locus.pos,
+      span: bmPayload.locus.span,
+      activeTab: bmPayload.locus.activeTab,
+      variantSummary: bmPayload.locus.variantSummary,
+      snapshot: bmPayload,
+    });
+
+    await upsertRecentProject({
+      projectId: projSnapshot.projectId,
+      projectName: projSnapshot.projectName,
+      updatedAt: Date.now(),
+      sampleCount: projSnapshot.samples.length,
+      fastaFileName: projSnapshot.reference.fastaFileName,
+      sourceMode: projSnapshot.sourceMode,
+      snapshot: projSnapshot,
+      dirHandle: localDirHandleRef.current || dbRootHandleRef.current,
+      fileHandles: { ...sampleHandlesRef.current },
+    });
+
+    await refreshRecentProjectsList();
+
+    if (params.exportToFile) {
+      try {
+        await exportBookmarkToDisk(bmPayload);
+        showToast('Bookmark saved & exported to JSON.', 'success');
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          showToast(err?.message || 'Failed to export bookmark file.', 'error');
+        }
+      }
+    } else {
+      showToast('Bookmark saved.', 'success');
+    }
+  };
+
+  const applyBookmarkNavigation = async (
+    bm: SangerBookmarkFileV1,
+    bundledTraceFiles: File[] = []
+  ) => {
+    const st = useAnalysisStore.getState();
+    const isSameLoadedProject =
+      workspaceView === 'analysis' &&
+      projectId === bm.projectId &&
+      st.alignment !== null &&
+      st.samples.length > 0;
+
+    if (isSameLoadedProject) {
+      setActiveTab(bm.locus.activeTab || 'chromatogram');
+      setViewport(bm.locus.pos, bm.locus.span || 35);
+      showToast(
+        `Jumped to "${bm.title}" (${bm.locus.chrom || 'Consensus'}:${bm.locus.pos}).`,
+        'info'
+      );
+      return;
+    }
+
+    const matchingRecentProj = recentProjects.find((p) => p.projectId === bm.projectId);
+    await applyLoadedProject(bm.projectSnapshot, bundledTraceFiles, {
+      dirHandle: matchingRecentProj?.dirHandle,
+      fileHandles: matchingRecentProj?.fileHandles,
+    });
+    setViewport(bm.locus.pos, bm.locus.span || 35);
+    if (useAnalysisStore.getState().samples.some((s) => !s.missingFile)) {
+      setActiveTab(bm.locus.activeTab || 'chromatogram');
+    }
+  };
+
+  const handleOpenRecentBookmarkById = async (bookmarkId: string) => {
+    const found = recentBookmarks.find((b) => b.bookmarkId === bookmarkId);
+    if (!found) return;
+    await applyBookmarkNavigation(found.snapshot);
+  };
+
+  const handleDeleteBookmarkById = async (bookmarkId: string) => {
+    await deleteRecentBookmark(bookmarkId);
+    await refreshRecentProjectsList();
+  };
+
+  const handleDeleteProjectById = async (targetProjectId: string) => {
+    await deleteRecentProject(targetProjectId);
+    await refreshRecentProjectsList();
+  };
+
+  const handleOpenBookmarkFilePicker = () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,.sanger-bookmark.json';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = parseBookmarkJsonText(text);
+        await upsertRecentBookmark({
+          bookmarkId: parsed.bookmarkId,
+          title: parsed.title,
+          note: parsed.note,
+          createdAt: Date.now(),
+          projectId: parsed.projectId,
+          projectName: parsed.projectName,
+          chrom: parsed.locus.chrom,
+          pos: parsed.locus.pos,
+          span: parsed.locus.span,
+          activeTab: parsed.locus.activeTab,
+          variantSummary: parsed.locus.variantSummary,
+          snapshot: parsed,
+        });
+        await refreshRecentProjectsList();
+        await applyBookmarkNavigation(parsed);
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to parse bookmark file.', 'error');
+      }
+    };
+    input.click();
+  };
+
+  const handleSaveProject = async () => {
+    const st = useAnalysisStore.getState();
+    const disp = useDisplayStore.getState();
+    if (st.samples.length === 0) {
+      showToast('Load at least one sample before exporting a project.', 'warning');
+      return;
+    }
+    const payload = buildProjectPayload({
+      projectId,
+      projectName,
+      createdAt: projectCreatedAt,
+      sourceMode: st.sourceMode,
+      activeDatasetId: st.activeDatasetId,
+      activeDatasetLabel: st.activeDatasetLabel,
+      globalPloidy: st.globalPloidy ?? 2,
+      fastaFileName: st.fastaName,
+      rawFastaText: st.rawFastaText,
+      selectedFastaId: st.selectedFastaId,
+      analysisSettings: st.settings,
+      displaySettings: disp,
+      samples: st.samples,
+    });
+
+    try {
+      await exportProjectToDisk(payload);
+      await upsertRecentProject({
+        projectId: payload.projectId,
+        projectName: payload.projectName,
+        updatedAt: Date.now(),
+        sampleCount: payload.samples.length,
+        fastaFileName: payload.reference.fastaFileName,
+        sourceMode: payload.sourceMode,
+        snapshot: payload,
+        dirHandle: localDirHandleRef.current || dbRootHandleRef.current,
+        fileHandles: { ...sampleHandlesRef.current },
+      });
+      await refreshRecentProjectsList();
+      showToast(`Exported project "${payload.projectName}".`, 'success');
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        showToast(err?.message || 'Failed to export project file.', 'error');
+      }
+    }
+  };
+
+  const applyLoadedProject = async (
+    proj: SangerProjectFileV1,
+    bundledTraceFiles: File[] = [],
+    storedHandles?: {
+      dirHandle?: FileSystemDirectoryHandle | null;
+      fileHandles?: Record<string, FileSystemFileHandle>;
+    }
+  ) => {
+    sampleFileSizesRef.current = {};
+    sampleHandlesRef.current = {};
+    resetSession();
+
+    setProjectId(proj.projectId || `proj_${Date.now()}`);
+    setProjectName(proj.projectName || 'Loaded Project');
+    setProjectCreatedAt(proj.createdAt || new Date().toISOString());
+
+    setSourceMode(proj.sourceMode === 'none' ? 'local' : proj.sourceMode, proj.activeDatasetLabel);
+    setActiveDatasetId(proj.activeDatasetId, proj.activeDatasetLabel);
+    setGlobalPloidy(proj.globalPloidy || 2);
+    updateAnalysisSettings(proj.analysisSettings);
+    if (proj.displaySettings) {
+      updateDisplay(proj.displaySettings);
+    }
+    if (proj.notes) {
+      mergeSampleNotes(proj.notes);
+    }
+
+    if (proj.reference?.rawFastaText) {
+      setRawFastaText(proj.reference.rawFastaText);
+      const entries = parseMultiFastaEntries(proj.reference.rawFastaText);
+      setFastaCatalog(entries, proj.reference.selectedFastaId, proj.reference.fastaFileName);
+    }
+
+    setWorkspaceView('analysis');
+
+    // Attempt to resolve trace files from bundled files or persisted FileSystemHandles
+    const resolvedFiles: File[] = [];
+    const resolvedCandidates: IncomingAb1Candidate[] = [];
+    const resolvedMetas: SampleMeta[] = [];
+
+    const bundledByName = new Map(bundledTraceFiles.map((f) => [f.name.toLowerCase(), f]));
+
+    for (const sp of proj.samples) {
+      const fromBundle = bundledByName.get(sp.file.toLowerCase());
+      if (fromBundle) {
+        resolvedFiles.push(fromBundle);
+        resolvedCandidates.push({ file: fromBundle, relativePath: sp.relativePath });
+        resolvedMetas.push({
+          ...sp,
+          sel: false,
+          ploidyEst: null,
+          missingFile: false,
+        });
+        continue;
+      }
+
+      const h = storedHandles?.fileHandles?.[sp.id];
+      if (h) {
+        try {
+          let perm = await checkHandlePermission(h);
+          if (perm !== 'granted') {
+            perm = await (h as any).requestPermission?.({ mode: 'read' });
+          }
+          if (perm === 'granted') {
+            const f = await h.getFile();
+            sampleHandlesRef.current[sp.id] = h;
+            resolvedFiles.push(f);
+            resolvedCandidates.push({ file: f, relativePath: sp.relativePath, handle: h });
+            resolvedMetas.push({
+              ...sp,
+              sel: false,
+              ploidyEst: null,
+              missingFile: false,
+            });
+            continue;
+          }
+        } catch {
+          // Handle no longer valid
+        }
+      }
+
+      resolvedMetas.push({
+        ...sp,
+        sel: false,
+        ploidyEst: null,
+        missingFile: true,
+      });
+    }
+
+    if (resolvedFiles.length > 0) {
+      setActiveTab('chromatogram');
+      pendingSamplesMetaRef.current = resolvedMetas.filter((m) => !m.missingFile);
+      await dispatchAb1FilesToStore(resolvedFiles, null, {
+        append: false,
+        candidates: resolvedCandidates,
+      });
+      const missingCount = resolvedMetas.filter((m) => m.missingFile).length;
+      if (missingCount > 0) {
+        setRecoveryBanner(
+          `Loaded ${resolvedFiles.length} trace(s) from "${proj.projectName}". ${missingCount} file(s) need folder/file reconnection in Samples.`
+        );
+      }
+    } else {
+      setActiveTab('samples');
+      useAnalysisStore.setState({ samples: resolvedMetas });
+      setRecoveryBanner(
+        `Project "${proj.projectName}" metadata & notes loaded (${resolvedMetas.length} sample(s)). Click "+ Add Files" or "Open Folder" in Samples to reconnect the original .ab1/.scf files.`
+      );
+    }
+
+    await upsertRecentProject({
+      projectId: proj.projectId,
+      projectName: proj.projectName,
+      updatedAt: Date.now(),
+      sampleCount: proj.samples.length,
+      fastaFileName: proj.reference?.fastaFileName || null,
+      sourceMode: proj.sourceMode,
+      snapshot: proj,
+      dirHandle: storedHandles?.dirHandle || null,
+      fileHandles: { ...sampleHandlesRef.current },
+    });
+    await refreshRecentProjectsList();
+  };
+
+  const handleOpenRecentProjectById = async (targetProjectId: string) => {
+    const found = recentProjects.find((r) => r.projectId === targetProjectId);
+    if (!found) return;
+
+    // M-05: Auto-snapshot active project to IndexedDB before switching so edits are never lost
+    const curSt = useAnalysisStore.getState();
+    if (curSt.samples.length > 0 && projectId && projectId !== targetProjectId) {
+      try {
+        const curDisp = useDisplayStore.getState();
+        const curSnap = buildProjectPayload({
+          projectId,
+          projectName,
+          createdAt: projectCreatedAt,
+          sourceMode: curSt.sourceMode,
+          activeDatasetId: curSt.activeDatasetId,
+          activeDatasetLabel: curSt.activeDatasetLabel,
+          globalPloidy: curSt.globalPloidy ?? 2,
+          fastaFileName: curSt.fastaName,
+          rawFastaText: curSt.rawFastaText,
+          selectedFastaId: curSt.selectedFastaId,
+          analysisSettings: curSt.settings,
+          displaySettings: curDisp,
+          samples: curSt.samples,
+        });
+        await upsertRecentProject({
+          projectId: curSnap.projectId,
+          projectName: curSnap.projectName,
+          updatedAt: Date.now(),
+          sampleCount: curSnap.samples.length,
+          fastaFileName: curSnap.reference.fastaFileName,
+          sourceMode: curSnap.sourceMode,
+          snapshot: curSnap,
+          dirHandle: localDirHandleRef.current || dbRootHandleRef.current,
+          fileHandles: { ...sampleHandlesRef.current },
+        });
+      } catch {
+        // Non-blocking auto-snapshot
+      }
+    }
+    await applyLoadedProject(found.snapshot, [], {
+      dirHandle: found.dirHandle,
+      fileHandles: found.fileHandles,
+    });
+  };
+
+  const handleStartNewProjectFromWorkspace = () => {
+    if (samples.length > 0) {
+      const ok = window.confirm(
+        'Start a new project? This will clear the currently open samples and alignment from the active view.'
+      );
+      if (!ok) return;
+    }
+    sampleFileSizesRef.current = {};
+    sampleHandlesRef.current = {};
+    dbRootHandleRef.current = null;
+    localDirHandleRef.current = null;
+    pendingSamplesMetaRef.current = null;
+    setRecoveryBanner(null);
+    resetSession();
+    setProjectId(`proj_${Date.now()}`);
+    setProjectName(formatDefaultProjectName());
+    setProjectCreatedAt(new Date().toISOString());
+    setActiveTab('chromatogram');
+    setWizardOpen(true);
+  };
+
+  const handleHomeOpenDroppedOrSelectedFiles = async (files: File[]) => {
+    const ab1s = files.filter((f) => /\.(ab1|abi|scf)$/i.test(f.name));
+    const fastas = files.filter((f) => /\.(fa|fasta|fna)$/i.test(f.name));
+
+    // C-01: Strictly detect explicit .sanger-bookmark.json / .sanger-project.json first;
+    // ignore dotfiles like .sanger_notes.json or unrelated lab metadata JSON inside folders.
+    const explicitBm = files.find((f) => /\.sanger-bookmark\.json$/i.test(f.name));
+    const explicitProj = files.find((f) => /\.sanger-project\.json$/i.test(f.name));
+
+    if (explicitBm) {
+      try {
+        const text = await explicitBm.text();
+        const parsed = parseBookmarkJsonText(text);
+        await upsertRecentBookmark({
+          bookmarkId: parsed.bookmarkId,
+          title: parsed.title,
+          note: parsed.note,
+          createdAt: Date.now(),
+          projectId: parsed.projectId,
+          projectName: parsed.projectName,
+          chrom: parsed.locus.chrom,
+          pos: parsed.locus.pos,
+          span: parsed.locus.span,
+          activeTab: parsed.locus.activeTab,
+          variantSummary: parsed.locus.variantSummary,
+          snapshot: parsed,
+        });
+        await refreshRecentProjectsList();
+        await applyBookmarkNavigation(parsed, ab1s);
+        return;
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to parse bookmark file.', 'error');
+        return;
+      }
+    }
+
+    if (explicitProj) {
+      try {
+        const text = await explicitProj.text();
+        const parsed = parseProjectJsonText(text);
+        await applyLoadedProject(parsed, ab1s);
+        return;
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to parse project file.', 'error');
+        return;
+      }
+    }
+
+    // Check generic non-dotfile .json files by inspecting their format field safely
+    const genericJsons = files.filter(
+      (f) => f.name.toLowerCase().endsWith('.json') && !f.name.startsWith('.')
+    );
+    for (const jf of genericJsons) {
+      try {
+        const raw = JSON.parse(await jf.text());
+        if (raw?.format === 'sanger-browser-bookmark' && raw?.version === 1) {
+          const parsed = raw as SangerBookmarkFileV1;
+          await upsertRecentBookmark({
+            bookmarkId: parsed.bookmarkId,
+            title: parsed.title,
+            note: parsed.note,
+            createdAt: Date.now(),
+            projectId: parsed.projectId,
+            projectName: parsed.projectName,
+            chrom: parsed.locus.chrom,
+            pos: parsed.locus.pos,
+            span: parsed.locus.span,
+            activeTab: parsed.locus.activeTab,
+            variantSummary: parsed.locus.variantSummary,
+            snapshot: parsed,
+          });
+          await refreshRecentProjectsList();
+          await applyBookmarkNavigation(parsed, ab1s);
+          return;
+        }
+        if (raw?.format === 'sanger-browser-project' && raw?.version === 1) {
+          await applyLoadedProject(raw as SangerProjectFileV1, ab1s);
+          return;
+        }
+      } catch {
+        // Ignore non-Sanger or malformed auxiliary JSON files when traces are present
+      }
+    }
+
+    if (ab1s.length === 0) {
+      showToast('No valid Sanger Browser project/bookmark (.json) or .ab1/.abi/.scf trace files found.', 'warning');
+      return;
+    }
+
+    sampleFileSizesRef.current = {};
+    sampleHandlesRef.current = {};
+    resetSession();
+    const newProjId = `proj_${Date.now()}`;
+    const inferredName =
+      ab1s[0].webkitRelativePath?.split('/')[0] ||
+      ab1s[0].name.replace(/\.(ab1|abi|scf)$/i, '') ||
+      formatDefaultProjectName();
+    setProjectId(newProjId);
+    setProjectName(inferredName);
+    setProjectCreatedAt(new Date().toISOString());
+    setSourceMode('local', '');
+    setWorkspaceView('analysis');
+    setActiveTab('chromatogram');
+
+    const preferredRef =
+      fastas.find((f) => /^reference\.(fa|fasta)$/i.test(f.name)) || fastas[0] || null;
+    const overrideRef = preferredRef
+      ? { text: await preferredRef.text(), name: preferredRef.name }
+      : null;
+    await dispatchAb1FilesToStore(ab1s, overrideRef, { append: false });
+  };
+
+  const handleHomeOpenProjectPicker = async () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = '.json,.sanger-project.json,.ab1,.abi,.scf,.fa,.fasta,.fna';
+    input.onchange = async () => {
+      const list = Array.from(input.files || []);
+      if (list.length > 0) {
+        await handleHomeOpenDroppedOrSelectedFiles(list);
+      }
+    };
+    input.click();
+  };
+
+  // C-02: True directory picker for Open Trace Folder (showDirectoryPicker + webkitdirectory fallback)
+  const handleHomeOpenTraceFolder = async () => {
+    if ('showDirectoryPicker' in window) {
+      try {
+        const dirHandle: FileSystemDirectoryHandle = await (window as any).showDirectoryPicker({
+          mode: 'read',
+        });
+        const ab1Files: File[] = [];
+        const ab1Candidates: IncomingAb1Candidate[] = [];
+        const fastaFiles: File[] = [];
+        let projectJsonFile: File | null = null;
+
+        const walkDir = async (handle: FileSystemDirectoryHandle, prefix: string) => {
+          for await (const [name, entry] of (handle as any).entries()) {
+            const rel = prefix ? `${prefix}/${name}` : name;
+            if (entry.kind === 'file') {
+              if (/\.(ab1|abi|scf)$/i.test(name)) {
+                const file = await entry.getFile();
+                ab1Files.push(file);
+                ab1Candidates.push({ file, relativePath: rel, handle: entry });
+              } else if (/\.(fa|fasta|fna)$/i.test(name)) {
+                fastaFiles.push(await entry.getFile());
+              } else if (/\.sanger-project\.json$/i.test(name) && !projectJsonFile) {
+                projectJsonFile = await entry.getFile();
+              }
+            } else if (entry.kind === 'directory' && !name.startsWith('.')) {
+              await walkDir(entry, rel);
+            }
+          }
+        };
+
+        await walkDir(dirHandle, dirHandle.name);
+
+        if (projectJsonFile) {
+          try {
+            const parsed = parseProjectJsonText(await (projectJsonFile as File).text());
+            localDirHandleRef.current = dirHandle;
+            await bindDirectoryForNotes(dirHandle);
+            await applyLoadedProject(parsed, ab1Files, { dirHandle });
+            return;
+          } catch {
+            // Fall through to loading trace files directly
+          }
+        }
+
+        if (ab1Files.length === 0) {
+          showToast(`No .ab1, .abi, or .scf trace files found in "${dirHandle.name}".`, 'warning');
+          return;
+        }
+
+        sampleFileSizesRef.current = {};
+        sampleHandlesRef.current = {};
+        resetSession();
+        localDirHandleRef.current = dirHandle;
+        await bindDirectoryForNotes(dirHandle);
+
+        setProjectId(`proj_${Date.now()}`);
+        setProjectName(dirHandle.name || formatDefaultProjectName());
+        setProjectCreatedAt(new Date().toISOString());
+        setSourceMode('local', '');
+        setWorkspaceView('analysis');
+        setActiveTab('chromatogram');
+
+        const preferredRef =
+          fastaFiles.find((f) => /^reference\.(fa|fasta)$/i.test(f.name)) || fastaFiles[0] || null;
+        const overrideRef = preferredRef
+          ? { text: await preferredRef.text(), name: preferredRef.name }
+          : null;
+        await dispatchAb1FilesToStore(ab1Files, overrideRef, {
+          append: false,
+          candidates: ab1Candidates,
+        });
+        return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+        // Fall through to webkitdirectory input
+      }
+    }
+
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    (input as any).webkitdirectory = true;
+    input.onchange = async () => {
+      const list = Array.from(input.files || []);
+      if (list.length > 0) {
+        await handleHomeOpenDroppedOrSelectedFiles(list);
+      }
+    };
+    input.click();
   };
 
   const jumpVariant = (dir: -1 | 1) => {
@@ -888,15 +1678,153 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
-      <AppHeader
-        onOpenWizard={() => setWizardOpen(true)}
-        onNewSession={handleNewSession}
-        onSelectFastaId={handleSelectFastaId}
-        onLoadFastaFile={applyFastaFileWithAutoSelect}
-        onJumpVariant={jumpVariant}
-      />
+      {workspaceView === 'home' ? (
+        <WorkspaceHome
+          recoveredSession={recoveredSnapshot}
+          recentProjects={recentProjects.map((rp) => ({
+            id: rp.projectId,
+            title: rp.projectName,
+            subtitle: `${rp.sampleCount} sample(s) · ${rp.fastaFileName || 'Auto Consensus'} · ${new Date(
+              rp.updatedAt
+            ).toLocaleDateString()}`,
+            updatedAt: rp.updatedAt,
+          }))}
+          onNewProject={() => {
+            setProjectId(`proj_${Date.now()}`);
+            setProjectName(formatDefaultProjectName());
+            setProjectCreatedAt(new Date().toISOString());
+            setWizardOpen(true);
+          }}
+          onOpenProjectFiles={handleHomeOpenDroppedOrSelectedFiles}
+          onOpenProjectPicker={handleHomeOpenProjectPicker}
+          onOpenTraceFolder={() => {
+            void handleHomeOpenTraceFolder();
+          }}
+          recentBookmarks={recentBookmarks.map((bm) => ({
+            id: bm.bookmarkId,
+            title: bm.title,
+            subtitle: `${bm.projectName} · ${bm.chrom || 'Consensus'}:${bm.pos}${
+              bm.note ? ` — ${bm.note}` : ''
+            }`,
+            updatedAt: bm.createdAt,
+          }))}
+          onOpenBookmarkPicker={handleOpenBookmarkFilePicker}
+          onSelectRecentBookmark={(id) => {
+            void handleOpenRecentBookmarkById(id);
+          }}
+          onDeleteRecentBookmark={(id) => {
+            void handleDeleteBookmarkById(id);
+          }}
+          onSelectRecentProject={(id) => {
+            void handleOpenRecentProjectById(id);
+          }}
+          onDeleteRecentProject={(id) => {
+            void handleDeleteProjectById(id);
+          }}
+          onViewAllBookmarks={() => setViewAllModalMode('bookmarks')}
+          onViewAllProjects={() => setViewAllModalMode('projects')}
+          onRestoreLastSession={() => {
+            if (recoveredRecordRef.current) {
+              void executeSessionRecovery(recoveredRecordRef.current);
+            }
+          }}
+          onDismissRecoveryPrompt={() => {
+            // Keep persisted session intact in IndexedDB; simply start fresh on Workspace Home
+            setRecoveredSnapshot(null);
+          }}
+        />
+      ) : (
+        <>
+          <AppHeader
+            projectName={projectName}
+            lastSavedAt={lastSavedAt}
+            onCreateBookmark={() => {
+              setEditingBookmark(null);
+              setBookmarkModalOpen(true);
+            }}
+            onSelectFastaId={handleSelectFastaId}
+            onLoadFastaFile={applyFastaFileWithAutoSelect}
+            onJumpVariant={jumpVariant}
+          />
 
-      <main className="content-area" style={{ width: '100%', maxWidth: '100%' }}>
+          <div className="ws-analysis-body">
+            <WorkspacePanel
+              projectName={projectName}
+              recentProjects={recentProjects}
+              recentBookmarks={recentBookmarks}
+              onRenameProject={setProjectName}
+              onGoHome={() => {
+                void refreshRecentProjectsList();
+                setWorkspaceView('home');
+              }}
+              onNewProject={handleStartNewProjectFromWorkspace}
+              onSaveProject={() => {
+                void handleSaveProject();
+              }}
+              onOpenProject={handleHomeOpenProjectPicker}
+              onOpenTraceFolder={() => {
+                void handleHomeOpenTraceFolder();
+              }}
+              onSelectRecentProject={(id) => {
+                void handleOpenRecentProjectById(id);
+              }}
+              onCreateBookmark={() => {
+                setEditingBookmark(null);
+                setBookmarkModalOpen(true);
+              }}
+              onEditBookmark={(bm) => {
+                setEditingBookmark(bm);
+                setBookmarkModalOpen(true);
+              }}
+              onOpenBookmark={handleOpenBookmarkFilePicker}
+              onSelectBookmark={(id) => {
+                void handleOpenRecentBookmarkById(id);
+              }}
+              onViewAllBookmarks={() => setViewAllModalMode('bookmarks')}
+              onViewAllProjects={() => setViewAllModalMode('projects')}
+            />
+
+            <main className="content-area" style={{ flex: 1, minWidth: 0 }}>
+        {recoveryBanner && (
+          <div className="ws-missing-bar">
+            <div className="ws-missing-bar-text">
+              <strong>⚠ Trace Reconnection:</strong> {recoveryBanner}
+            </div>
+            <div className="ws-missing-bar-actions">
+              {samples.some((s) => s.missingFile) && (
+                <>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ padding: '4px 10px', fontSize: 12 }}
+                    onClick={() => {
+                      void handleReconnectMissingFolder();
+                    }}
+                  >
+                    Reconnect Trace Folder
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: '4px 10px', fontSize: 12 }}
+                    onClick={handleReconnectMissingFiles}
+                  >
+                    Select Missing Files
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="btn-xs"
+                onClick={() => setRecoveryBanner(null)}
+                title="Dismiss banner"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+
         {errors.length > 0 && (
           <div className="warn-box">File read error(s): {errors.join('; ')}</div>
         )}
@@ -1149,23 +2077,76 @@ export const App: React.FC = () => {
             />
           )}
         </div>
-      </main>
+            </main>
+          </div>
+        </>
+      )}
+
+      <ViewAllWorkspaceItemsModal
+        mode={viewAllModalMode}
+        projects={recentProjects}
+        bookmarks={recentBookmarks}
+        onClose={() => setViewAllModalMode(null)}
+        onSelectProject={(id) => {
+          void handleOpenRecentProjectById(id);
+        }}
+        onDeleteProject={(id) => {
+          void handleDeleteProjectById(id);
+        }}
+        onSelectBookmark={(id) => {
+          void handleOpenRecentBookmarkById(id);
+        }}
+        onEditBookmark={(bm) => {
+          setEditingBookmark(bm);
+          setBookmarkModalOpen(true);
+        }}
+        onDeleteBookmark={(id) => {
+          void handleDeleteBookmarkById(id);
+        }}
+      />
+
+      <CreateBookmarkModal
+        open={bookmarkModalOpen}
+        editingBookmark={editingBookmark}
+        projectName={projectName}
+        chrom={alignment?.chrom || variantResult?.chrom || null}
+        pos={center}
+        span={span}
+        activeTab={activeTab}
+        variantSummary={getCurrentVariantSummary()}
+        onClose={() => {
+          setEditingBookmark(null);
+          setBookmarkModalOpen(false);
+        }}
+        onSaveBookmark={handleSaveBookmark}
+      />
 
       <StartupWizardModal
         open={wizardOpen}
-        onClose={() => setWizardOpen(false)}
+        onClose={() => {
+          setWizardOpen(false);
+          if (useAnalysisStore.getState().samples.length > 0 || useAnalysisStore.getState().isProcessing) {
+            setWorkspaceView('analysis');
+          }
+        }}
         onApplyFasta={applyFastaFileWithAutoSelect}
         onOpenDatabaseModal={() => {
           setWizardOpen(false);
           setDbModalOpen(true);
         }}
         onClearDbLabel={() => setSourceMode('local', '')}
+        projectName={projectName}
+        onProjectNameChange={setProjectName}
       />
+
+<ToastContainer />
 
       <LocalDatabaseModal
         open={dbModalOpen}
         onClose={() => setDbModalOpen(false)}
         onLoadDatasetFiles={async ({ ab1Files, refFile, label }) => {
+          setWorkspaceView('analysis');
+          setActiveTab('chromatogram');
           setSourceMode('database', label);
           let overrideRef: { text: string; name: string } | null = null;
           if (refFile) {

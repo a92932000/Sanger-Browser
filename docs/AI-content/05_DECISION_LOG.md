@@ -1,0 +1,49 @@
+# 05 — Architectural & Algorithmic Decision Log
+
+## DL-01: Dual-Store Isolation (`analysisStore` vs `displayStore`)
+- **Decision**: Separate biological data/settings from viewport, styling, and display-only sample metadata (`name`, `sel`, row order).
+- **Rationale**: Re-running Gotoh alignment or 5-stage variant calling on every pan, zoom, gain tweak, or sample rename caused noticeable UI lag. Isolating display state guarantees 60fps canvas redraws without worker roundtrips.
+
+## DL-02: Sentinel Value `NO_COORD = -2147483648` for Insertions
+- **Decision**: Represent unmapped/inserted bases in `Int32Array` using `-2147483648` instead of `-1` or `0`.
+- **Rationale**: During anchor-free consensus assembly, left-extending reads temporarily produce coordinates `<= 0` before final coordinate rebasing, and custom FASTA coordinates can start at `1`.
+
+## DL-03: Zero Fallback for Missing Local Maxima in `computeOwnPeakSignal`
+- **Decision**: Set `peakSignalConfig.noMaxFallback = 'zero'` so channels without a true local maximum inside a base's $\pm 0.5\text{ step}$ window record `0` rather than sampling the trace value at the window center.
+- **Rationale**: Prevents shoulder-peak false positives next to closely spaced peaks.
+
+## DL-04: Piecewise-Linear Monotonic Trace Warping (`traceWarp.ts`)
+- **Decision**: Build warp tables strictly from monotonically increasing `(peakPos, coord)` mapped anchors and extrapolate overhangs using median step slope.
+- **Rationale**: Prevents `NO_COORD` insertion peaks from breaking binary search monotonicity.
+
+## DL-05: Custom Zero-Dependency Vector Contexts (`SvgVectorContext` & `PdfVectorContext`)
+- **Decision**: Implement a custom `VectorDrawContext` abstraction outputting both SVG XML and raw PDF 1.4 binary streams instead of rasterizing canvases into PDFs.
+- **Rationale**: Produces publication-ready vector figures with zero external PDF library dependencies.
+
+## DL-06: Bidirectional Partial-Indel Normalization (`normalizeEvents`)
+- **Decision**: Normalize mixed-trace frameshift events regardless of whether primary basecalls follow wild-type (`k > 0`) or mutant (`k < 0`) alleles, suppressing downstream echo hits within `100 bp`.
+- **Rationale**: Accurately locates frameshift breakpoints in polyploid/heterozygous mixtures regardless of dominant peak allele.
+
+## DL-07: Home-First Startup & Non-Destructive Recovery
+- **Decision**: Always launch into `WorkspaceHome` (`workspaceView = 'home'`) and show a non-intrusive recovery bar whose `Dismiss` button hides the prompt without deleting IndexedDB session data.
+- **Rationale**: Prevents disorienting jumps into stale analyses while preserving user data if they change their mind.
+
+## DL-08: Self-Contained `.sanger-bookmark.json` Snapshots
+- **Decision**: Embed `projectSnapshot` inside each `SangerBookmarkFileV1` record.
+- **Rationale**: Enables single-file sharing and cross-project bookmark jumping even when the target project is not currently open.
+
+## DL-09: Non-Blocking Toast Notifications (`ToastContainer`)
+- **Decision**: Replace blocking `window.alert()` calls for export confirmations, duplicate skips, and recoverable parse/file warnings with auto-dismissing bottom-right toasts.
+- **Rationale**: Keeps the analysis workflow fluid without modal interruptions while still surfacing clear status feedback.
+
+## DL-10: Auto-Snapshot Before Project Switch & Two-Step Deletion Guard
+- **Decision**: Automatically snapshot the active project into IndexedDB `recent_projects` before switching to another project, and require a two-step `✕` -> `Remove?` click to delete saved projects or bookmarks.
+- **Rationale**: Eliminates silent data loss from accidental project switching or misclicks on delete icons.
+
+## DL-11: Header-Anchored Workspace Drawer Toggle (`[☰]`)
+- **Decision**: Place the Workspace drawer toggle, active project name, auto-save status, and quick `⚑ Bookmark` CTA in `AppHeader`, and return `null` from `WorkspacePanel` when collapsed.
+- **Rationale**: Reclaims 100% horizontal viewport width for `ChromatogramCanvas` when the drawer is closed while keeping workspace context and bookmarking one click away.
+
+## DL-12: System Timestamp Default Project Naming (`formatDefaultProjectName`)
+- **Decision**: Default new projects in `StartupWizardModal`, `App.tsx`, and `projectStorage.ts` to the local system date and time (`YYYY-MM-DD HH:mm:ss`) rather than a static `Untitled Project` string, while allowing custom input in Wizard Step 1.
+- **Rationale**: Creating multiple unnamed projects with identical titles caused ambiguous project identification and unexpected behavior when reopening saved bookmarks across sessions.

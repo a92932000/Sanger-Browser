@@ -3,16 +3,21 @@ import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
 
 interface AppHeaderProps {
-  onOpenWizard: () => void;
-  onNewSession: () => void;
+  projectName?: string;
+  lastSavedAt?: number | null;
+  onCreateBookmark?: () => void;
   onSelectFastaId: (fastaId: string | null) => void;
   onLoadFastaFile: (file: File) => Promise<void>;
   onJumpVariant: (dir: -1 | 1) => void;
+  // Optional legacy props for backward compatibility
+  onOpenWizard?: () => void;
+  onNewSession?: () => void;
 }
 
 export const AppHeader: React.FC<AppHeaderProps> = ({
-  onOpenWizard,
-  onNewSession,
+  projectName = 'Untitled Project',
+  lastSavedAt = null,
+  onCreateBookmark,
   onSelectFastaId,
   onLoadFastaFile,
   onJumpVariant,
@@ -24,11 +29,21 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
     selectedFastaId,
     alignment,
     variantResult,
+    samples,
     isProcessing,
     progressText,
   } = useAnalysisStore();
 
-  const { center, span, setViewport, panBy, zoomBy } = useDisplayStore();
+  const {
+    center,
+    span,
+    workspacePanelOpen,
+    toggleWorkspacePanel,
+    setViewport,
+    panBy,
+    zoomBy,
+  } = useDisplayStore();
+
   const [regionInput, setRegionInput] = useState('');
   const headerFastaInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -58,12 +73,15 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
 
   const modeBadge =
     sourceMode === 'database'
-      ? `Database${activeDatasetLabel ? `: ${activeDatasetLabel}` : ''}`
+      ? `DB${activeDatasetLabel ? `: ${activeDatasetLabel}` : ''}`
       : sourceMode === 'local'
-      ? 'Local Files'
-      : 'No Source';
+      ? 'Local'
+      : 'Empty';
 
   const hasRefEntries = fastaEntries.length > 0;
+  const savedTimeText = lastSavedAt
+    ? new Date(lastSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : null;
 
   return (
     <header
@@ -72,20 +90,41 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
-        gap: 12,
-        padding: '8px 14px',
+        gap: 10,
+        padding: '7px 12px',
         flexWrap: 'wrap',
       }}
     >
-      {/* Left: Brand + Current Source Mode */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <span className="brand-title">Sanger Browser</span>
-        <span className="version-badge">v{__APP_VERSION__}</span>
+      {/* Left: Workspace Drawer Toggle + Brand + Active Project Context + Auto-save Status */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        <button
+          type="button"
+          className={`btn-secondary ws-header-menu-btn ${workspacePanelOpen ? 'active' : ''}`}
+          onClick={toggleWorkspacePanel}
+          title={workspacePanelOpen ? 'Hide Workspace Panel' : 'Open Workspace Panel'}
+          aria-label="Toggle Workspace Panel"
+        >
+          ☰
+        </button>
+
+        <span className="brand-title" style={{ whiteSpace: 'nowrap' }}>
+          Sanger Browser
+        </span>
+        <span style={{ color: '#475569', fontSize: 12 }}>/</span>
+        <button
+          type="button"
+          className="ws-header-proj-btn"
+          onClick={toggleWorkspacePanel}
+          title={`Active Project: ${projectName} (click to open Workspace Panel)`}
+        >
+          {projectName || 'Untitled Project'}
+        </button>
+
         <span
           style={{
-            fontSize: 11,
+            fontSize: 10.5,
             fontWeight: 600,
-            padding: '2px 8px',
+            padding: '2px 7px',
             borderRadius: 12,
             background:
               sourceMode === 'database'
@@ -100,14 +139,29 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                 ? '#166534'
                 : '#475569',
             border: '1px solid rgba(15,23,42,0.08)',
+            maxWidth: 150,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
           }}
+          title={modeBadge}
         >
           {modeBadge}
         </span>
+
+        {savedTimeText && !isProcessing && (
+          <span
+            className="ws-autosave-pill"
+            title={`Automatically saved locally in browser at ${savedTimeText}`}
+          >
+            ✓ Auto-saved
+          </span>
+        )}
+
         {isProcessing && <span className="progress-pill">{progressText}</span>}
       </div>
 
-      {/* Center: Reference / Consensus selector (LEFT of range box) + Sequence Range */}
+      {/* Center: Reference / Consensus selector + Sequence Range + Pan/Zoom/Variant Nav */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           <span style={{ fontSize: 11, fontWeight: 600, color: '#CBD5E1' }}>Ref:</span>
@@ -125,7 +179,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
               border: '1px solid #475569',
               background: '#1E293B',
               color: '#F8FAFC',
-              maxWidth: 210,
+              maxWidth: 195,
             }}
           >
             {!hasRefEntries ? (
@@ -171,7 +225,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
           onChange={(e) => setRegionInput(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && handleRegionGo()}
           style={{
-            width: 195,
+            width: 185,
             padding: '4px 8px',
             fontSize: 12,
             borderRadius: 5,
@@ -275,26 +329,24 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
         )}
       </div>
 
-      {/* Right: Setup Wizard vs New Session */}
+      {/* Right: Quick Locus Bookmark Action (zero sidebar reflow) */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={onOpenWizard}
-          style={{ padding: '5px 10px', fontSize: 12, fontWeight: 600 }}
-          title="Re-open setup wizard without clearing current session"
-        >
-          Setup Wizard
-        </button>
-        <button
-          type="button"
-          className="btn-primary"
-          onClick={onNewSession}
-          style={{ padding: '5px 10px', fontSize: 12, fontWeight: 600 }}
-          title="Clear current session and start fresh"
-        >
-          New Session
-        </button>
+        {onCreateBookmark && (
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={samples.length === 0}
+            onClick={onCreateBookmark}
+            style={{ padding: '5px 10px', fontSize: 12, fontWeight: 600 }}
+            title={
+              samples.length === 0
+                ? 'Load at least one trace file to bookmark a locus'
+                : 'Bookmark current genomic coordinate and view'
+            }
+          >
+            ⚑ Bookmark
+          </button>
+        )}
       </div>
     </header>
   );

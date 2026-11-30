@@ -18,6 +18,17 @@ export function getSampleNote(fileName: string): string {
   return cachedNotesMap[fileName] || '';
 }
 
+export function getAllSampleNotes(): Record<string, string> {
+  return { ...cachedNotesMap };
+}
+
+export function mergeSampleNotes(incoming: Record<string, string>): void {
+  if (!incoming || typeof incoming !== 'object') return;
+  cachedNotesMap = { ...cachedNotesMap, ...incoming };
+  saveToLocalStorage(cachedNotesMap);
+  notifyListeners();
+}
+
 function loadFromLocalStorage(): Record<string, string> {
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_KEY);

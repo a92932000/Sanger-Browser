@@ -26,9 +26,16 @@ export type ActiveTab =
   | 'samples'
   | 'setting';
 
+export type WorkspaceView = 'home' | 'analysis';
+
 interface DisplayState extends DisplaySettings {
+  workspaceView: WorkspaceView;
+  workspacePanelOpen: boolean;
   activeTab: ActiveTab;
 
+  setWorkspaceView: (view: WorkspaceView) => void;
+  setWorkspacePanelOpen: (open: boolean) => void;
+  toggleWorkspacePanel: () => void;
   setActiveTab: (tab: ActiveTab) => void;
   setViewport: (center: number, span?: number) => void;
   panBy: (deltaBases: number, minCoord: number, maxCoord: number) => void;
@@ -37,6 +44,8 @@ interface DisplayState extends DisplaySettings {
 }
 
 export const useDisplayStore = create<DisplayState>((set) => ({
+  workspaceView: 'home',
+  workspacePanelOpen: false,
   activeTab: 'samples',
   center: 50,
   span: 35,
@@ -78,6 +87,9 @@ export const useDisplayStore = create<DisplayState>((set) => ({
 
   showAnnot: true,
 
+  setWorkspaceView: (workspaceView) => set({ workspaceView }),
+  setWorkspacePanelOpen: (workspacePanelOpen) => set({ workspacePanelOpen }),
+  toggleWorkspacePanel: () => set((s) => ({ workspacePanelOpen: !s.workspacePanelOpen })),
   setActiveTab: (activeTab) => set({ activeTab }),
   setViewport: (center, span) =>
     set((s) => ({

@@ -16,6 +16,7 @@ import {
   buildDbFromFileList,
 } from '../utils/localDbAndVcf';
 import { bindDirectoryForNotes } from '../utils/noteStorage';
+import { formatDefaultProjectName } from '../utils/projectName';
 import { FlatDatabaseDataset } from '../types/sanger';
 
 interface StartupWizardModalProps {
@@ -24,6 +25,8 @@ interface StartupWizardModalProps {
   onApplyFasta: (file: File) => Promise<void>;
   onOpenDatabaseModal: () => void;
   onClearDbLabel: () => void;
+  projectName?: string;
+  onProjectNameChange?: (name: string) => void;
 }
 
 interface StagedLocalFile {
@@ -39,6 +42,8 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
   open,
   onClose,
   onClearDbLabel,
+  projectName,
+  onProjectNameChange,
 }) => {
   const {
     sourceMode: activeSessionSource,
@@ -60,6 +65,9 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [chosenSource, setChosenSource] = useState<'local' | 'database'>('local');
   const [appendToExisting, setAppendToExisting] = useState<boolean>(false);
+  const [wizardProjectName, setWizardProjectName] = useState<string>(() =>
+    formatDefaultProjectName()
+  );
 
   // Step 2: Local Files staging state (accumulative)
   const [stagedFiles, setStagedFiles] = useState<StagedLocalFile[]>([]);
@@ -101,6 +109,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
       setStep(1);
       setChosenSource('local');
       setAppendToExisting(false);
+      setWizardProjectName(formatDefaultProjectName());
       setStagedFiles([]);
       setStagedRefFile(null);
       setStagedDirHandle(null);
@@ -108,12 +117,20 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
       setSelectedDsId('');
       setBusyMsg('');
       setErrMsg('');
+    } else {
+      const existing = (projectName || '').trim();
+      setWizardProjectName(
+        existing && existing !== 'Untitled Project'
+          ? existing
+          : formatDefaultProjectName()
+      );
     }
-  }, [open, activeSessionSamples.length]);
+  }, [open, activeSessionSamples.length, projectName]);
 
   if (!open) return null;
 
   const hasExistingSession = activeSessionSamples.length > 0;
+  const resolvedProjectName = wizardProjectName.trim() || formatDefaultProjectName();
 
   // Accumulative file staging with 3-tier SHA-256 deduplication
   const stageCandidates = async (candidates: IncomingAb1Candidate[]) => {
@@ -263,6 +280,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
 
   const handleStartAnalysis = async () => {
     setErrMsg('');
+    const finalProjectName = wizardProjectName.trim() || formatDefaultProjectName();
     try {
       useAnalysisStore.getState().setRecoveryBanner(null);
       if (chosenSource === 'local') {
@@ -277,6 +295,8 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
           clearAllSamples();
           setSourceMode('local', '');
         }
+        onProjectNameChange?.(finalProjectName);
+
         let overrideRef: { text: string; name: string } | null = null;
         if (stagedRefFile) {
           overrideRef = {
@@ -316,6 +336,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
         const label = `${selectedDataset.regionName} / ${selectedDataset.datasetName}`;
         setSourceMode('database', label);
         setActiveDatasetId(selectedDataset.id, label);
+        onProjectNameChange?.(finalProjectName);
 
         const [ab1Files, refFile] = await Promise.all([
           selectedDataset.getAb1Files(),
@@ -416,7 +437,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
             <div
               key={s.num}
               onClick={() => {
-                if (s.num === 1 || (s.num === 2) || (s.num === 3 && canProceedStep2)) {
+                if (s.num === 1 || s.num === 2 || (s.num === 3 && canProceedStep2)) {
                   setStep(s.num as 1 | 2 | 3);
                 }
               }}
@@ -488,6 +509,60 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
           {/* STEP 1: SOURCE SELECTION */}
           {step === 1 && (
             <div>
+              {/* Project Name Input */}
+              <div
+                style={{
+                  background: '#F8FAFC',
+                  border: '1px solid #CBD5E1',
+                  borderRadius: 8,
+                  padding: 12,
+                  marginBottom: 16,
+                }}
+              >
+                <label
+                  htmlFor="wizard-project-name"
+                  style={{
+                    display: 'block',
+                    fontSize: 12,
+                    fontWeight: 700,
+                    color: '#0F172A',
+                    marginBottom: 6,
+                  }}
+                >
+                  Project Name
+                </label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    id="wizard-project-name"
+                    type="text"
+                    value={wizardProjectName}
+                    onChange={(e) => setWizardProjectName(e.target.value)}
+                    placeholder={formatDefaultProjectName()}
+                    style={{
+                      flex: 1,
+                      padding: '6px 10px',
+                      borderRadius: 5,
+                      border: '1px solid #94A3B8',
+                      fontSize: 13,
+                      background: '#FFFFFF',
+                      color: '#0F172A',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ fontSize: 11, padding: '4px 10px', whiteSpace: 'nowrap' }}
+                    title="Reset to current system date & time"
+                    onClick={() => setWizardProjectName(formatDefaultProjectName())}
+                  >
+                    Use Current Time
+                  </button>
+                </div>
+                <div style={{ fontSize: 11, color: '#64748B', marginTop: 5 }}>
+                  Defaults to current system date &amp; time if left unchanged or blank, preventing duplicate project names when reopening bookmarks.
+                </div>
+              </div>
+
               <div style={{ fontSize: 13, fontWeight: 700, color: '#0F172A', marginBottom: 8 }}>
                 Choose your sequencing data source:
               </div>
@@ -896,6 +971,9 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
                   fontSize: 13,
                 }}
               >
+                <div>
+                  <strong>Project Name:</strong> {resolvedProjectName}
+                </div>
                 <div>
                   <strong>Data Source:</strong>{' '}
                   {chosenSource === 'local'
