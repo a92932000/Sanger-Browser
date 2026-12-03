@@ -3,6 +3,7 @@ import { useAnalysisStore } from '../store/analysisStore';
 import { IncomingAb1Candidate } from './fileDeduplicator';
 
 export interface DispatchBatchOptions {
+  ctrlFlags?: boolean[];
   append?: boolean;
   overrideRef?: { text: string; name: string } | null;
   candidates?: IncomingAb1Candidate[];

@@ -1,69 +1,73 @@
 # 00 — Project Overview
 
-## 1. Summary
-**Sanger Browser (`sanger-browser-web`)** is a client-side web application built with React, TypeScript, and Zustand for interactive Sanger sequencing chromatogram inspection, sequence alignment, polyploid/mixed-peak variant calling, reproducible project & locus bookmark management, and publication-ready figure/VCF export.
+## 1. Purpose & Scope
+**SangerBrowser Web (`sanger-browser-web`, v1.0.9)** is a zero-backend, client-side Sanger sequencing trace viewer, multiple-sequence aligner, polyploid variant caller, and publication-grade figure/VCF exporter ported from R/Shiny (`app.v1.0.3.R`) to TypeScript, React 18, Zustand, and HTML5 Canvas/SVG/PDF vector rendering.
 
 ## 2. Core Capabilities
-- **Workspace Home & Collapsible Workspace Drawer**:
-  - Dedicated `WorkspaceHome` launch screen supporting recursive file/folder drag-and-drop (`.sanger-project.json`, `.sanger-bookmark.json`, `.ab1`/`.abi`/`.scf` trace folders, `.fa`/`.fasta` references), true directory opening (`showDirectoryPicker` + `webkitdirectory` fallback), non-intrusive previous session restoration, and quick access to `Recent Bookmarks` and `Recent Projects`.
-  - Header-anchored `[☰]` drawer toggle (`AppHeader.tsx`) with active project context, `✓ Auto-saved` indicator, and one-click `⚑ Bookmark` button. When collapsed, `WorkspacePanel` renders `null` so `ChromatogramCanvas` spans 100% viewport width.
-- **Multi-Format Trace Parsing**: Magic-byte auto-detection supporting Applied Biosystems ABIF (`.ab1`, `.abi`) and Staden SCF v2/v3 (`.scf`, including delta-delta decompression).
-- **Reference-Guided & Anchor-Free Alignment**:
-  - Aligns forward and reverse-complement reads against single/multi-FASTA references (`chr:start-end(strand)` header parsing) or builds an anchor-free de novo consensus when no FASTA reference is provided.
-- **Polyploid & Partial-Indel Variant Calling**:
-  - Estimates sample copy number (`2x`–`6x`), calls `SNP`/`DEL`/`INS`/`MIX` variants, and detects heterozygous/polyploid frameshift indels (`detectPartialIndels` across shifts $k \in [-10, 10]$).
+- **Trace Ingestion**: Parses binary `.ab1` / `.abi` (ABIF) and `.scf` (SCF v2/v3) chromatograms directly in the browser via a dedicated Web Worker (`bio.worker.ts`), with local file, directory (`showDirectoryPicker` / `webkitdirectory`), and adaptive local database loading.
+- **Alignment & Consensus**: Gotoh affine-gap Smith-Waterman alignment against optional reference FASTA (with genomic coordinate parsing) or iterative anchor-free de novo consensus assembly.
+- **Polyploid & Frameshift Variant Calling**: 5-stage quality/homopolymer/frameshift masking, automated ploidy estimation (`2x`–`6x`), bidirectional partial-indel deconvolution, consecutive deletion grouping, and polyploid genotype dosage inference.
 - **Interactive Visualization & Vector Export**:
-  - `OverviewBar`, `ChromatogramCanvas` (with real-time 4-channel hover signal HUD), `SitePanelsView`, and `HeatmapView` backed by unified Canvas2D / SVG / PDF 1.4 vector rendering (`vectorCanvas.ts`) and VCF v4.2 export (`generateVcfContent`).
-- **Local Data & Session Management**:
-  - Accumulative local file/folder import with 3-tier SHA-256 deduplication, lazy-indexed 2/3-tier Local Sequence Database browser, `.sanger_notes.json` sync, `.sanger-project.json` export/import with actionable missing-file reconnection bar, `.sanger-bookmark.json` locus bookmarks with in-place editing/updating, and IndexedDB session recovery.
+  - **Chromatogram View**: Multi-track 4-channel traces with piecewise-linear trace warping, clean deletion gap termination (`±0.62 bp` baseline drop + dashed gap marker), non-overlapping INDEL tags (`hdrH = 96`), screen-only red center-position triangle, primer hit lanes, and signal hover HUD.
+  - **Site Panels View**: Grid of per-variant × per-sample zoomed trace panels with synchronized deletion gap rendering and shared/per-site/per-sample scaling.
+  - **Heatmap View**: Interactive allele-ratio `%` heatmap and called-genotype matrix across detected variants or genomic windows.
+  - **Variants View**: Sortable/clickable variant summary table with one-click coordinate jump and **Export Variants CSV**, **Export Base calls CSV**, and **Export VCF (v4.2)**.
+  - **Samples View**: Drag-and-drop sample reordering, genotype similarity/A→Z/reverse sorting, batch rename (`Trim prefix/suffix`, `Find & Replace`, `Reset`), ploidy/control configuration, and folder-synced `.sanger_notes.json` annotations.
+  - **Setting View**: Staged parameter editing with selective pipeline re-execution.
+- **Workspace, Projects & Bookmarks**: Home-first workspace (`WorkspaceHome`), collapsible workspace drawer (`WorkspacePanel`), portable `.sanger-project.json` project save/restore with missing-trace reconnection, and self-contained `.sanger-bookmark.json` locus snapshots.
 
 ## 3. Repository Structure
 ```text
 sanger-browser-web/
-├── AGENTS.md                        # AI assistant operational rules & architectural invariants
-├── docs/AI-content/                       # Structured project documentation
-└── src/
-    ├── App.tsx                      # Root controller: WorkspaceView routing, Worker lifecycle, project/bookmark/recovery handlers
-    ├── styles.css                   # Design tokens, workspace layout, modal styles & toast stack
-    ├── types/
-    │   └── sanger.ts                # Core domain types, color palettes, NO_COORD sentinel
-    ├── store/
-    │   ├── analysisStore.ts         # Biological data, alignment, variant results, worker dispatchers
-    │   └── displayStore.ts          # workspaceView, workspacePanelOpen, activeTab, viewport (center/span), plot styling & filters
-    ├── workers/
-    │   └── bio.worker.ts            # Off-main-thread parser, aligner, ploidy estimator, variant caller
-    ├── core/                        # Pure TS bioinformatics engine (DOM-free)
-    │   ├── traceFile.ts             # Magic-byte router (ABIF vs SCF)
-    │   ├── abifParser.ts            # ABIF binary directory parser & own-peak signal extractor
-    │   ├── scfParser.ts             # Staden SCF v2/v3 parser
-    │   ├── aligner.ts               # K-mer windowing + Gotoh affine-gap Smith-Waterman + consensus builder
-    │   └── variantCaller.ts         # 5-stage masking, partial indel detector, allele ratio & site classifier
-    ├── utils/
-    │   ├── traceWarp.ts             # Monotonic piecewise-linear trace-to-genomic coordinate warper
-    │   ├── vectorCanvas.ts          # Unified Canvas2D / SVG / PDF 1.4 vector drawing contexts
-    │   ├── localDbAndVcf.ts         # Local DB scanner (2/3-tier), IndexedDB handle storage, VCF 4.2 generator
-    │   ├── fileDeduplicator.ts      # 3-tier deduplication (relativePath -> name+size -> SHA-256)
-    │   ├── sessionPersistence.ts    # IndexedDB active session snapshot & FileSystemHandle permission checker
-    │   ├── projectStorage.ts        # .sanger-project.json serializer/exporter & IndexedDB recent_projects store
-    │   ├── projectName.ts           # Local timestamp default project name generator (YYYY-MM-DD HH:mm:ss)
-    │   ├── bookmarkStorage.ts       # .sanger-bookmark.json serializer/exporter & IndexedDB recent_bookmarks store
-    │   ├── noteStorage.ts           # Bidirectional .sanger_notes.json + localStorage sample notes
-    │   ├── storeBridge.ts           # Decoupled dispatcher bridge between modals/tabs and App worker
-    │   └── toast.ts                 # Pub/sub non-blocking Toast notification dispatcher
-    └── components/
-        ├── WorkspaceHome.tsx        # Startup home: New/Open Project, Open Folder/Bookmark, Dropzone, Recent lists, Recovery bar
-        ├── WorkspacePanel.tsx       # Collapsible left workspace drawer (compact 2-col grid, project summary, bookmarks/projects)
-        ├── CreateBookmarkModal.tsx  # Modal for creating & editing/updating locus bookmarks
-        ├── ViewAllWorkspaceItemsModal.tsx # Searchable full-list manager for saved projects & bookmarks
-        ├── ToastContainer.tsx       # Bottom-right non-blocking toast stack
-        ├── AppHeader.tsx            # Top bar: [☰] drawer toggle, project title, mode badge, auto-saved status, Ref/FASTA selector, nav, Bookmark CTA
-        ├── StartupWizardModal.tsx   # 3-step onboarding modal (Source -> Data -> Confirm)
-        ├── LocalDatabaseModal.tsx   # 3-column Species > Region > Dataset browser modal
-        ├── OverviewBar.tsx            # Macro alignment & variant overview canvas
-        ├── ChromatogramCanvas.tsx   # Main multi-track trace viewer + hover signal HUD + VCF/figure export
-        ├── SitePanelsView.tsx       # Variant-centered multi-sample mini-trace matrix
-        ├── HeatmapView.tsx          # Allele ratio (%) and base-call matrix heatmap
-        ├── SamplesTabView.tsx       # Data source controls, sample ordering/renaming, ploidy & notes table
-        ├── SettingTabView.tsx       # Draft/Apply global analysis & visualization parameter editor
-        └── ToolbarPopover.tsx       # Draggable settings popover & figure export dialog
+├── docs/AI-content/
+│   ├── 00_PROJECT_OVERVIEW.md
+│   ├── 01_ARCHITECTURE.md
+│   ├── 02_DATA_MODELS.md
+│   ├── 03_FEATURE_SPECIFICATION.md
+│   ├── 04_DEVELOPMENT_STATUS.md
+│   ├── 05_DECISION_LOG.md
+│   └── 07_CHANGELOG.md
+├── src/
+│   ├── components/
+│   │   ├── AppHeader.tsx
+│   │   ├── ChromatogramCanvas.tsx
+│   │   ├── CreateBookmarkModal.tsx
+│   │   ├── HeatmapView.tsx
+│   │   ├── LocalDatabaseModal.tsx
+│   │   ├── OverviewBar.tsx
+│   │   ├── SamplesTabView.tsx
+│   │   ├── SettingTabView.tsx
+│   │   ├── SitePanelsView.tsx
+│   │   ├── StartupWizardModal.tsx
+│   │   ├── ToastContainer.tsx
+│   │   ├── ToolbarPopover.tsx
+│   │   ├── VariantsTabView.tsx
+│   │   ├── ViewAllWorkspaceItemsModal.tsx
+│   │   ├── WorkspaceHome.tsx
+│   │   └── WorkspacePanel.tsx
+│   ├── core/
+│   │   ├── abifParser.ts
+│   │   ├── aligner.ts
+│   │   ├── scfParser.ts
+│   │   ├── traceFile.ts
+│   │   ├── traceWarp.ts
+│   │   └── variantCaller.ts
+│   ├── store/
+│   │   ├── analysisStore.ts
+│   │   └── displayStore.ts
+│   ├── types/
+│   │   └── sanger.ts
+│   ├── utils/
+│   │   ├── bookmarkStorage.ts
+│   │   ├── localDbAndVcf.ts
+│   │   ├── noteStorage.ts
+│   │   ├── projectStorage.ts
+│   │   ├── sessionPersistence.ts
+│   │   └── vectorCanvas.ts
+│   ├── workers/
+│   │   └── bio.worker.ts
+│   ├── App.tsx
+│   ├── main.tsx
+│   └── styles.css
+└── package.json
 ```

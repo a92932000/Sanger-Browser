@@ -1,3 +1,4 @@
+import { generateVcfContent } from '../utils/localDbAndVcf';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
@@ -324,6 +325,29 @@ export const HeatmapView: React.FC = () => {
     );
   };
 
+  const handleExportVcf = () => {
+    const st = useAnalysisStore.getState();
+    const aln = st.alignment;
+    const vRes = st.variantResult;
+    if (!aln || !vRes) return;
+    const vcfText = generateVcfContent({
+      variantResult: vRes,
+      samples: st.samples,
+      reads: aln.reads,
+      chromName: aln.chrom || (aln.hasRef ? 'Reference' : 'Consensus'),
+      hasRef: Boolean(aln.hasRef),
+      refLength: aln.refSeq?.length,
+    });
+    const blob = new Blob([vcfText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const prefix = (aln.chrom || 'SangerBrowser').replace(/[^a-zA-Z0-9._-]+/g, '_');
+    a.href = url;
+    a.download = `${prefix}_variants.vcf`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
   return (
     <div>
       <div
@@ -522,6 +546,14 @@ export const HeatmapView: React.FC = () => {
           onResetPreview={() => setPreviewCfg(null)}
           onDownload={handleExport}
         />
+        <button
+          type="button"
+          className="btn-secondary"
+          onClick={handleExportVcf}
+          title="Export detected variants in standard VCF v4.2 format"
+        >
+          Export VCF
+        </button>
       </div>
 
       {mxType === 'maf' && mafCols === 'variants' && filteredSites.length === 0 ? (

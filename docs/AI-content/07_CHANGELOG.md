@@ -1,35 +1,23 @@
 # 07 — Changelog
 
-## v1.0.8 (2026-11-30) — Workspace UI Phases 1–4, UX Audit Phases A–C & Auto-Timestamp Project Naming
-- **Workspace, Projects & Bookmarks (UI Phases 1–4)**:
-  - Added `WorkspaceHome` launch screen with drag-and-drop ingestion, non-destructive IndexedDB recovery bar, and quick access to Recent Projects and Recent Bookmarks.
-  - Added collapsible `WorkspacePanel` drawer, `CreateBookmarkModal`, `ViewAllWorkspaceItemsModal`, and portable `.sanger-project.json` / `.sanger-bookmark.json` persistence (`projectStorage.ts`, `bookmarkStorage.ts`).
-- **UX Audit Improvements (UX Phases A–C)**:
-  - Recursive folder ingestion via drag-and-drop and `Open Trace Folder` while ignoring `.sanger_notes.json`; cancelling the Setup Wizard from Home keeps users on `WorkspaceHome`.
-  - Consolidated `AppHeader` with `[☰]` workspace toggle, clickable active project name, `✓ Auto-saved` indicator, and one-click `⚑ Bookmark` button; collapsed drawer reclaims 100% viewport width.
-  - Added bookmark editing with optional current-locus update, missing-file one-click reconnection actions (`Reconnect Trace Folder` / `Select Missing Files`), auto-snapshot protection before switching projects, and two-click (`✕` -> `Remove?`) deletion guard.
-  - Replaced blocking `alert()`/`confirm()` dialogs with non-blocking `ToastContainer` (`src/utils/toast.ts`) and standardized modal `Escape` handling, `autoFocus`, and CSS tokens.
-- **Project Naming Improvement**:
-  - Added `src/utils/projectName.ts` (`formatDefaultProjectName`, format `YYYY-MM-DD HH:mm:ss`) and editable **Project Name** input in `StartupWizardModal` Step 1 (with **Use Current Time** button and Step 3 confirmation) so unnamed new projects no longer collide when reopening bookmarks.
+## v1.0.9 (2026-12-03) — Visualization Refinement, Variants Tab Restoration & Sample Table Layout
+- **Chromatogram Header & Center Indicator (`ChromatogramCanvas.tsx`)**:
+  - Restored the screen-only red center-position triangle (`#D62728`) in the `CanvasRenderingContext2D` render pass (`tipY = layout.hdrH - 29`) without polluting `VectorDrawContext` exports.
+  - Increased header height to `hdrH = 96` and separated coordinate ticks (`y = 26`), italic INDEL labels (`y = 58`), center indicator (`y = 67`), and variant column highlights (`y = 68+`) to eliminate label collisions.
+- **Deletion Gap Rendering (`ChromatogramCanvas.tsx`, `SitePanelsView.tsx`)**:
+  - Added cohort-aware deletion gap boundary clamping (`gLo = cPrev + 0.62`, `gHi = cNext - 0.62`) that smoothly drops flanking peaks to baseline `yBot` and renders a dashed baseline marker across deleted coordinates.
+- **Variants Tab & Universal VCF Export (`VariantsTabView.tsx`, `App.tsx`, `ChromatogramCanvas.tsx`, `SitePanelsView.tsx`, `HeatmapView.tsx`)**:
+  - Restored the **Variants** tab (`activeTab === 'variants'`) with interactive coordinate-jumping variant table, **Export Variants CSV**, **Export Base calls CSV**, and **Export VCF**.
+  - Added **Export VCF** buttons to the **Chromatogram**, **Site Panels**, and **Heatmap** toolbars.
+- **Sample Table Column Reordering (`SamplesTabView.tsx`)**:
+  - Restored the `⠿` drag-handle icon in the `#` column and restored the original `File` column.
+  - Removed the `MeanQ` column.
+  - Reordered columns to `⠿ #` → `Show` → `Ctrl` → `File` → `Ploidy` → `Est.` → `Strand` → `Display name` → `Note`.
 
-## Current Release — UX Audit Polish & Workflow Refinement (Phases A–C)
-- **Navigation & Layout (`AppHeader.tsx`, `WorkspacePanel.tsx`, `styles.css`)**:
-  - Added header-anchored `[☰]` workspace drawer toggle, clickable active project title, `✓ Auto-saved` indicator, and one-click `⚑ Bookmark` CTA; removed redundant header wizard/session buttons.
-  - Collapsed `WorkspacePanel` completely (`return null`) when closed so `ChromatogramCanvas` spans 100% viewport width; reorganized drawer actions into a compact 2-column grid and replaced the read-only `Loaded Traces` list with a concise project summary and `Manage Samples` shortcut.
-- **Safety, Recovery & Bookmark Editing (`App.tsx`, `CreateBookmarkModal.tsx`, `ViewAllWorkspaceItemsModal.tsx`, `WorkspaceHome.tsx`)**:
-  - Fixed folder drag-and-drop JSON detection so dotfiles (`.sanger_notes.json`) and unrelated lab JSON files never block `.ab1`/`.scf` trace loading (`C-01`).
-  - Implemented true recursive directory selection (`showDirectoryPicker` + `webkitdirectory` fallback) for `Open Trace Folder` (`C-02`).
-  - Added two-step `✕` -> `Remove?` confirmation on project/bookmark deletion (`C-03`) and automatic IndexedDB snapshotting before switching projects (`M-05`).
-  - Added in-place bookmark editing (`Edit Bookmark` mode) with optional locus coordinate update (`H-02`), `Escape` key dismissal (`M-04`), and automatic search reset in `ViewAllWorkspaceItemsModal` (`M-02`).
-  - Added an actionable missing-file reconnection bar (`Reconnect Trace Folder` / `Select Missing Files`) when opening transferred projects (`H-03`).
-- **Feedback & Design Consistency (`ToastContainer.tsx`, `toast.ts`, `styles.css`)**:
-  - Replaced blocking `alert()` dialogs with a non-blocking toast notification stack (`M-03`) and unified modal design tokens (`.ws-modal-*`, `L-01`).
+## v1.0.7 — Workspace Home, Projects, Bookmarks & Mixed-Indel Consistency
+- Added `WorkspaceHome`, collapsible `WorkspacePanel`, `.sanger-project.json` serialization with missing-trace reconnection, and self-contained `.sanger-bookmark.json` locus snapshots.
+- Standardized bidirectional partial-indel normalization (`normalizeEvents`) and left-aligned polyploid VCF v4.2 output (`generateVcfContent`).
 
-## Prior Release — Workspace, Project & Bookmark System (Phases 1–4)
-- **Workspace Home & Collapsible Workspace Panel**:
-  - Built `WorkspaceHome.tsx` with recursive file/folder dropzone, IndexedDB session recovery bar, and `Recent Bookmarks` / `Recent Projects` cards.
-- **Portable `.sanger-project.json` & `.sanger-bookmark.json`**:
-  - Implemented `projectStorage.ts`, `bookmarkStorage.ts`, `CreateBookmarkModal.tsx`, and `ViewAllWorkspaceItemsModal.tsx` with bidirectional cross-project locus navigation.
-
-## Baseline Release — Core Bioinformatics & Visualization Engine
-- Implemented ABIF/SCF binary parsers, K-mer + Gotoh local/consensus aligner, 5-stage polyploid & partial-indel variant caller, dual-store Zustand + Web Worker architecture, Canvas2D/SVG/PDF 1.4 vector exporters, and VCF v4.2 export.
+## v1.0.4 – v1.0.6 — Vector Export Engine & Signal HUD
+- Implemented `SvgVectorContext` and `PdfVectorContext` for resolution-independent figure export.
+- Added signal hover tooltip HUD in `ChromatogramCanvas` and folder-synced `.sanger_notes.json` annotations.

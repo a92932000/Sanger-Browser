@@ -1,189 +1,217 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
 import {
   collectFilesFromDirectoryHandle,
   dispatchAb1FilesToStore,
 } from '../utils/storeBridge';
-import {
-  deduplicateIncomingFiles,
-  IncomingAb1Candidate,
-} from '../utils/fileDeduplicator';
-import {
-  scanAdaptiveDirectoryHandleToDb,
-  flattenLocalDbTree,
-  saveSavedDbHandle,
-  buildDbFromFileList,
-} from '../utils/localDbAndVcf';
-import { bindDirectoryForNotes } from '../utils/noteStorage';
-import { formatDefaultProjectName } from '../utils/projectName';
-import { FlatDatabaseDataset } from '../types/sanger';
+
+export interface StagedAb1Item {
+  uid: string;
+  file: File;
+  name: string;
+  size: number;
+  ctl: boolean;
+  relativePath?: string;
+}
+
+export interface StagedFastaItem {
+  uid: string;
+  file: File;
+  name: string;
+  text: string;
+  seqHeaders: string[];
+}
 
 interface StartupWizardModalProps {
   open: boolean;
   onClose: () => void;
-  onApplyFasta: (file: File) => Promise<void>;
+  onApplyFasta?: (file: File) => Promise<void>;
   onOpenDatabaseModal: () => void;
   onClearDbLabel: () => void;
   projectName?: string;
   onProjectNameChange?: (name: string) => void;
 }
 
-interface StagedLocalFile {
-  key: string;
-  file: File;
-  displayName: string;
-  relativePath: string;
-  contentHash: string;
-  handle?: FileSystemFileHandle;
+const AB1_RE = /\.(ab1|abi|scf)$/i;
+const FASTA_RE = /\.(fa|fasta|fna)$/i;
+
+function extractFastaHeaders(text: string, fallbackName: string): string[] {
+  const headers: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('>')) {
+      const h = line.slice(1).trim().split(/\s+/)[0];
+      if (h) headers.push(h);
+    }
+  }
+  return headers.length > 0 ? headers : [fallbackName.replace(/\.(fa|fasta|fna)$/i, '')];
+}
+
+async function readDroppedEntries(dataTransfer: DataTransfer): Promise<File[]> {
+  const files: File[] = [];
+  const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+  const entries = items
+    .map((it) => (it as any).webkitGetAsEntry?.())
+    .filter(Boolean);
+
+  if (entries.length > 0) {
+    const walkEntry = async (entry: any, prefix = ''): Promise<void> => {
+      if (entry.isFile) {
+        const f: File = await new Promise((resolve, reject) =>
+          entry.file(resolve, reject)
+        );
+        if (prefix && !(f as any)._relPath) {
+          Object.defineProperty(f, '_relPath', { value: `${prefix}/${f.name}` });
+        }
+        files.push(f);
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const readBatch = (): Promise<any[]> =>
+          new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        let batch = await readBatch();
+        while (batch.length > 0) {
+          for (const child of batch) {
+            await walkEntry(child, prefix ? `${prefix}/${entry.name}` : entry.name);
+          }
+          batch = await readBatch();
+        }
+      }
+    };
+    for (const ent of entries) {
+      await walkEntry(ent, '');
+    }
+    return files;
+  }
+
+  return Array.from(dataTransfer.files || []);
 }
 
 export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
   open,
   onClose,
+  onOpenDatabaseModal,
   onClearDbLabel,
   projectName,
   onProjectNameChange,
 }) => {
-  const {
-    sourceMode: activeSessionSource,
-    samples: activeSessionSamples,
-    globalPloidy,
-    settings,
-    fastaName: activeFastaName,
-    dbRootName,
-    dbDatasets,
-    setGlobalPloidy,
-    setSourceMode,
-    setDatabaseCatalog,
-    setActiveDatasetId,
-    setRawFastaText,
-    setFastaCatalog,
-    clearAllSamples,
-  } = useAnalysisStore();
+  const samples = useAnalysisStore((s) => s.samples);
+  const setActiveTab = useDisplayStore((s) => s.setActiveTab);
 
-  const [step, setStep] = useState<1 | 2 | 3>(1);
-  const [chosenSource, setChosenSource] = useState<'local' | 'database'>('local');
-  const [appendToExisting, setAppendToExisting] = useState<boolean>(false);
-  const [wizardProjectName, setWizardProjectName] = useState<string>(() =>
-    formatDefaultProjectName()
-  );
+  // 4 steps: 1: Source Selection, 2: Ab1 files, 3: Reference FASTA, 4: Confirmation
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [sourceMode, setSourceMode] = useState<'local' | 'database'>('local');
 
-  // Step 2: Local Files staging state (accumulative)
-  const [stagedFiles, setStagedFiles] = useState<StagedLocalFile[]>([]);
-  const [stagedRefFile, setStagedRefFile] = useState<File | null>(null);
-  const [stagedDirHandle, setStagedDirHandle] = useState<FileSystemDirectoryHandle | null>(null);
+  // Default Sample Ploidy: NO memory, NO default — must be explicitly selected
+  const [selectedPloidy, setSelectedPloidy] = useState<number | null>(null);
+  const [customPloidyInput, setCustomPloidyInput] = useState<string>('');
 
-  // Step 2: Database lazy-loaded state
-  const [dbSearch, setDbSearch] = useState<string>('');
-  const [selectedDsId, setSelectedDsId] = useState<string>('');
+  // Step 2: Staged AB1 files (supports drag-and-drop add, reorder, and CTRL selection)
+  const [stagedAb1, setStagedAb1] = useState<StagedAb1Item[]>([]);
+  const [dragAb1Idx, setDragAb1Idx] = useState<number | null>(null);
+  const [ab1DropActive, setAb1DropActive] = useState(false);
+
+  // Step 3: Multiple Reference FASTA files
+  const [stagedFastas, setStagedFastas] = useState<StagedFastaItem[]>([]);
+  const [fastaDropActive, setFastaDropActive] = useState(false);
 
   const [busyMsg, setBusyMsg] = useState<string>('');
   const [errMsg, setErrMsg] = useState<string>('');
 
   const ab1InputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
-  const dbFallbackInputRef = useRef<HTMLInputElement | null>(null);
-  const refInputRef = useRef<HTMLInputElement | null>(null);
+  const fastaInputRef = useRef<HTMLInputElement | null>(null);
 
-  const filteredDatasets = useMemo(() => {
-    const q = dbSearch.trim().toLowerCase();
-    if (!q) return dbDatasets;
-    return dbDatasets.filter(
-      (d) =>
-        d.datasetName.toLowerCase().includes(q) ||
-        d.regionName.toLowerCase().includes(q) ||
-        d.speciesName.toLowerCase().includes(q) ||
-        (d.refFileName && d.refFileName.toLowerCase().includes(q))
-    );
-  }, [dbDatasets, dbSearch]);
-
-  const selectedDataset: FlatDatabaseDataset | null = useMemo(
-    () => dbDatasets.find((d) => d.id === selectedDsId) || filteredDatasets[0] || null,
-    [dbDatasets, filteredDatasets, selectedDsId]
-  );
-
+  // Reset wizard completely when opened on a fresh/empty session (e.g. New Session)
   useEffect(() => {
     if (!open) return;
-    if (activeSessionSamples.length === 0) {
-      setStep(1);
-      setChosenSource('local');
-      setAppendToExisting(false);
-      setWizardProjectName(formatDefaultProjectName());
-      setStagedFiles([]);
-      setStagedRefFile(null);
-      setStagedDirHandle(null);
-      setDbSearch('');
-      setSelectedDsId('');
-      setBusyMsg('');
-      setErrMsg('');
-    } else {
-      const existing = (projectName || '').trim();
-      setWizardProjectName(
-        existing && existing !== 'Untitled Project'
-          ? existing
-          : formatDefaultProjectName()
-      );
-    }
-  }, [open, activeSessionSamples.length, projectName]);
+    setStep(1);
+    setSourceMode('local');
+    setSelectedPloidy(null);
+    setCustomPloidyInput('');
+    setStagedAb1([]);
+    setStagedFastas([]);
+    setBusyMsg('');
+    setErrMsg('');
+  }, [open, samples.length === 0]);
 
   if (!open) return null;
 
-  const hasExistingSession = activeSessionSamples.length > 0;
-  const resolvedProjectName = wizardProjectName.trim() || formatDefaultProjectName();
-
-  // Accumulative file staging with 3-tier SHA-256 deduplication
-  const stageCandidates = async (candidates: IncomingAb1Candidate[]) => {
-    setErrMsg('');
-    const virtualExistingMetas = stagedFiles.map((sf) => ({
-      id: sf.key,
-      file: sf.file.name,
-      name: sf.displayName,
-      use: true,
-      sel: false,
-      ctl: false,
-      ploidy: 2,
-      ploidyEst: null,
-      relativePath: sf.relativePath,
-      contentHash: sf.contentHash,
-    }));
-    const virtualSizes: Record<string, number> = {};
-    stagedFiles.forEach((sf) => {
-      virtualSizes[sf.key] = sf.file.size;
-    });
-
-    const dedup = await deduplicateIncomingFiles(
-      candidates,
-      virtualExistingMetas,
-      virtualSizes
-    );
-
-    if (dedup.accepted.length > 0) {
-      const additions: StagedLocalFile[] = dedup.accepted.map((item, idx) => ({
-        key: `stg_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-        file: item.file,
-        displayName: item.displayName,
-        relativePath: item.relativePath,
-        contentHash: item.contentHash,
-        handle: item.handle,
-      }));
-      setStagedFiles((prev) => [...prev, ...additions]);
-    }
-    if (dedup.skippedDuplicateCount > 0) {
-      setErrMsg(`Skipped ${dedup.skippedDuplicateCount} duplicate file(s) (identical path or SHA-256 content).`);
+  const applyPloidyToStore = (val: number) => {
+    const st = useAnalysisStore.getState() as any;
+    if (typeof st.setGlobalPloidy === 'function') {
+      st.setGlobalPloidy(val);
+    } else {
+      useAnalysisStore.setState({
+        globalPloidy: val,
+        samples: (st.samples || []).map((smp: any) => ({ ...smp, ploidy: val })),
+      });
     }
   };
 
-  const handleAddAb1Files = async (fileList: FileList) => {
-    const ab1s = Array.from(fileList).filter((f) => /\.(ab1|abi|scf)$/i.test(f.name));
-    if (ab1s.length === 0) {
-      setErrMsg('No .ab1 / .abi / .scf files selected.');
+  const addIncomingAb1Files = (incoming: File[]) => {
+    const valid = incoming.filter((f) => AB1_RE.test(f.name));
+    if (valid.length === 0) {
+      setErrMsg('No .ab1 / .abi / .scf files detected.');
       return;
     }
-    await stageCandidates(ab1s.map((file) => ({ file })));
+    setErrMsg('');
+    setStagedAb1((prev) => {
+      const existingKeys = new Set(prev.map((x) => `${x.name}::${x.size}`));
+      const next = [...prev];
+      valid.forEach((f, idx) => {
+        const key = `${f.name}::${f.size}`;
+        if (!existingKeys.has(key)) {
+          existingKeys.add(key);
+          next.push({
+            uid: `ab1_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+            file: f,
+            name: f.name,
+            size: f.size,
+            ctl: false,
+            relativePath: (f as any)._relPath || (f as any).webkitRelativePath || undefined,
+          });
+        }
+      });
+      return next;
+    });
   };
 
-  const handleAddFolder = async () => {
+  const addIncomingFastaFiles = async (incoming: File[]) => {
+    const valid = incoming.filter((f) => FASTA_RE.test(f.name));
+    if (valid.length === 0) {
+      setErrMsg('No .fa / .fasta / .fna reference files detected.');
+      return;
+    }
+    setErrMsg('');
+    const parsedItems: StagedFastaItem[] = [];
+    for (let i = 0; i < valid.length; i++) {
+      const f = valid[i];
+      const text = await f.text();
+      const seqHeaders = extractFastaHeaders(text, f.name);
+      parsedItems.push({
+        uid: `fa_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+        file: f,
+        name: f.name,
+        text,
+        seqHeaders,
+      });
+    }
+    setStagedFastas((prev) => {
+      const existingNames = new Set(prev.map((x) => `${x.name}::${x.file.size}`));
+      const next = [...prev];
+      for (const item of parsedItems) {
+        const key = `${item.name}::${item.file.size}`;
+        if (!existingNames.has(key)) {
+          existingNames.add(key);
+          next.push(item);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleFolderPick = async () => {
     setErrMsg('');
     if (typeof (window as any).showDirectoryPicker === 'function') {
       try {
@@ -191,24 +219,19 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
         const dirHandle: FileSystemDirectoryHandle = await (window as any).showDirectoryPicker({
           mode: 'read',
         });
-        setStagedDirHandle(dirHandle);
-        const { candidates, preferredRef } = await collectFilesFromDirectoryHandle(dirHandle);
-        if (candidates.length === 0) {
-          setErrMsg('No .ab1 / .abi / .scf files found in selected folder.');
-          setBusyMsg('');
-          return;
-        }
-        await stageCandidates(candidates);
-        if (!stagedRefFile && preferredRef) {
-          setStagedRefFile(preferredRef);
+        const res = await collectFilesFromDirectoryHandle(dirHandle);
+        if (res.ab1Files.length === 0) {
+          setErrMsg('No .ab1 / .abi / .scf files found in the selected folder.');
+        } else {
+          addIncomingAb1Files(res.ab1Files);
+          if (res.allFastaFiles && res.allFastaFiles.length > 0) {
+            await addIncomingFastaFiles(res.allFastaFiles);
+          }
         }
       } catch (e: any) {
-        if (e?.name === 'AbortError') return;
-        if (e?.name === 'SecurityError') {
-          folderInputRef.current?.click();
-          return;
+        if (e?.name !== 'AbortError') {
+          setErrMsg(e?.message || 'Failed to read folder.');
         }
-        setErrMsg(e?.message || 'Unable to scan folder.');
       } finally {
         setBusyMsg('');
       }
@@ -217,139 +240,102 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
     }
   };
 
-  const handleFallbackFolderInput = async (fileList: FileList) => {
-    const all = Array.from(fileList);
-    const ab1s = all.filter((f) => /\.(ab1|abi|scf)$/i.test(f.name));
-    const fastas = all.filter((f) => /\.(fa|fasta|fna)$/i.test(f.name));
-    const preferredRef =
-      fastas.find((f) => /^reference\.(fa|fasta)$/i.test(f.name)) || fastas[0] || null;
-    if (ab1s.length === 0) {
-      setErrMsg('No .ab1 / .abi / .scf files found in selected folder.');
+  const reorderStagedAb1 = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+    setStagedAb1((prev) => {
+      const copy = [...prev];
+      const [moved] = copy.splice(fromIdx, 1);
+      copy.splice(toIdx, 0, moved);
+      return copy;
+    });
+  };
+
+  const toggleStagedCtrl = (uid: string) => {
+    setStagedAb1((prev) =>
+      prev.map((item) => (item.uid === uid ? { ...item, ctl: !item.ctl } : item))
+    );
+  };
+
+  const removeStagedAb1 = (uid: string) => {
+    setStagedAb1((prev) => prev.filter((item) => item.uid !== uid));
+  };
+
+  const removeStagedFasta = (uid: string) => {
+    setStagedFastas((prev) => prev.filter((item) => item.uid !== uid));
+  };
+
+  // Validation rules
+  const hasPloidy = selectedPloidy !== null && selectedPloidy >= 1;
+  const ctrlCount = stagedAb1.filter((x) => x.ctl).length;
+  const requiresCtrl = stagedAb1.length >= 2;
+  const step2Valid = stagedAb1.length > 0 && (!requiresCtrl || ctrlCount >= 1);
+
+  const handleStep1Next = () => {
+    if (!hasPloidy) {
+      setErrMsg('Please select a Default Sample Ploidy before continuing.');
       return;
     }
-    await stageCandidates(ab1s.map((file) => ({ file })));
-    if (!stagedRefFile && preferredRef) {
-      setStagedRefFile(preferredRef);
-    }
-  };
-
-  const handlePickDatabaseFolder = async () => {
     setErrMsg('');
-    if (typeof (window as any).showDirectoryPicker === 'function') {
-      try {
-        setBusyMsg('Scanning database directory (lazy index)...');
-        const handle: FileSystemDirectoryHandle = await (window as any).showDirectoryPicker({
-          mode: 'read',
-        });
-        await saveSavedDbHandle(handle);
-        await bindDirectoryForNotes(handle);
-        const tree = await scanAdaptiveDirectoryHandleToDb(handle);
-        const flat = flattenLocalDbTree(tree);
-        setDatabaseCatalog(tree.rootName, flat, flat[0]?.id || null);
-        if (flat.length > 0) {
-          setSelectedDsId(flat[0].id);
-        } else {
-          setErrMsg('No valid datasets (.ab1 folders) detected in the selected database directory.');
-        }
-      } catch (e: any) {
-        if (e?.name === 'AbortError') return;
-        if (e?.name === 'SecurityError') {
-          dbFallbackInputRef.current?.click();
-          return;
-        }
-        setErrMsg(e?.message || 'Unable to scan database folder.');
-      } finally {
-        setBusyMsg('');
-      }
-    } else {
-      dbFallbackInputRef.current?.click();
+    applyPloidyToStore(selectedPloidy!);
+    if (sourceMode === 'database') {
+      onClose();
+      onOpenDatabaseModal();
+      return;
     }
+    setStep(2);
   };
 
-  const handleFallbackDatabaseFolder = (fileList: FileList) => {
-    const tree = buildDbFromFileList(fileList);
-    const flat = flattenLocalDbTree(tree);
-    setDatabaseCatalog(tree.rootName, flat, flat[0]?.id || null);
-    if (flat.length > 0) {
-      setSelectedDsId(flat[0].id);
-      setErrMsg('');
-    } else {
-      setErrMsg('No valid datasets detected in the selected folder.');
+  const handleStep2Next = () => {
+    if (stagedAb1.length === 0) {
+      setErrMsg('Please add at least one .ab1 file.');
+      return;
     }
+    if (requiresCtrl && ctrlCount === 0) {
+      setErrMsg('Please select at least one Control (CTRL) sample when analyzing multiple files.');
+      return;
+    }
+    setErrMsg('');
+    setStep(3);
   };
 
   const handleStartAnalysis = async () => {
+    if (!hasPloidy || !step2Valid) return;
     setErrMsg('');
-    const finalProjectName = wizardProjectName.trim() || formatDefaultProjectName();
+    setBusyMsg(`Loading ${stagedAb1.length} trace file(s) and starting alignment...`);
     try {
-      useAnalysisStore.getState().setRecoveryBanner(null);
-      if (chosenSource === 'local') {
-        if (stagedFiles.length === 0) {
-          setErrMsg('Please add at least one .ab1 file before starting analysis.');
-          return;
-        }
-        setBusyMsg(`Starting analysis on ${stagedFiles.length} sample(s)...`);
-        const shouldAppend = hasExistingSession && activeSessionSource === 'local' && appendToExisting;
-        if (!shouldAppend) {
-          onClearDbLabel();
-          clearAllSamples();
-          setSourceMode('local', '');
-        }
-        onProjectNameChange?.(finalProjectName);
+      applyPloidyToStore(selectedPloidy!);
+      onClearDbLabel();
 
-        let overrideRef: { text: string; name: string } | null = null;
-        if (stagedRefFile) {
-          overrideRef = {
-            text: await stagedRefFile.text(),
-            name: stagedRefFile.name,
-          };
-        } else if (!shouldAppend) {
-          setRawFastaText(null);
-          setFastaCatalog([], null, null);
-        }
-
-        const files = stagedFiles.map((s) => s.file);
-        const candidates: IncomingAb1Candidate[] = stagedFiles.map((s) => ({
-          file: s.file,
-          relativePath: s.relativePath,
-          handle: s.handle,
-        }));
-
-        await dispatchAb1FilesToStore(files, overrideRef, {
-          append: shouldAppend,
-          candidates,
-          dirHandle: stagedDirHandle,
-        });
-        setStagedFiles([]);
-        setStagedRefFile(null);
-        useDisplayStore.getState().setActiveTab('chromatogram');
-        onClose();
-      } else {
-        if (!selectedDataset) {
-          setErrMsg('Please select a dataset from the database before starting analysis.');
-          return;
-        }
-        setBusyMsg(`Loading dataset ${selectedDataset.datasetName}...`);
-        clearAllSamples();
-        setRawFastaText(null);
-        setFastaCatalog([], null, null);
-        const label = `${selectedDataset.regionName} / ${selectedDataset.datasetName}`;
-        setSourceMode('database', label);
-        setActiveDatasetId(selectedDataset.id, label);
-        onProjectNameChange?.(finalProjectName);
-
-        const [ab1Files, refFile] = await Promise.all([
-          selectedDataset.getAb1Files(),
-          selectedDataset.getRefFile(),
-        ]);
-        let overrideRef: { text: string; name: string } | null = null;
-        if (refFile) {
-          overrideRef = { text: await refFile.text(), name: refFile.name };
-        }
-        await dispatchAb1FilesToStore(ab1Files, overrideRef, { append: false });
-        useDisplayStore.getState().setActiveTab('chromatogram');
-        onClose();
+      // Merge multiple Reference FASTA files into a single multi-FASTA payload
+      let overrideRef: { text: string; name: string } | null = null;
+      if (stagedFastas.length > 0) {
+        const mergedText = stagedFastas
+          .map((f) => {
+            const raw = f.text.trim();
+            return raw.startsWith('>') ? raw : `>${f.name}\n${raw}`;
+          })
+          .join('\n');
+        const labelName =
+          stagedFastas.length === 1
+            ? stagedFastas[0].name
+            : `${stagedFastas.length} FASTA files (${stagedFastas.map((x) => x.name).join(', ')})`;
+        overrideRef = { text: mergedText + '\n', name: labelName };
       }
+
+      const orderedFiles = stagedAb1.map((x) => x.file);
+      const ctrlFlags = stagedAb1.map((x) => x.ctl);
+
+      await dispatchAb1FilesToStore(orderedFiles, overrideRef, {
+        append: false,
+        ctrlFlags,
+        candidates: stagedAb1.map((x) => ({
+          file: x.file,
+          relativePath: x.relativePath,
+        })),
+      } as any);
+
+      setActiveTab('chromatogram');
+      onClose();
     } catch (e: any) {
       setErrMsg(e?.message || 'Failed to start analysis.');
     } finally {
@@ -357,8 +343,27 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
     }
   };
 
-  const canProceedStep2 =
-    chosenSource === 'local' ? stagedFiles.length > 0 : selectedDataset !== null;
+  const ploidyPresets = [
+    { val: 1, title: '1x (Haploid)', desc: 'Single allele per locus' },
+    { val: 2, title: '2x (Diploid)', desc: 'Two-copy genome (50% ratio)' },
+    { val: 3, title: '3x (Triploid)', desc: 'Three-copy genome (33% / 67%)' },
+    { val: 4, title: '4x (Tetraploid)', desc: 'Four-copy genome (25% / 50% / 75%)' },
+  ];
+
+  const stepsMeta = [
+    { num: 1 as const, label: '1. Source Selection' },
+    { num: 2 as const, label: '2. Ab1 files' },
+    { num: 3 as const, label: '3. Reference FASTA' },
+    { num: 4 as const, label: '4. Confirmation' },
+  ];
+
+  const canJumpToStep = (target: 1 | 2 | 3 | 4): boolean => {
+    if (target === 1) return true;
+    if (!hasPloidy || sourceMode === 'database') return false;
+    if (target === 2) return true;
+    if (!step2Valid) return false;
+    return true;
+  };
 
   return (
     <div
@@ -375,7 +380,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
     >
       <div
         style={{
-          width: 'min(700px, 96vw)',
+          width: 'min(740px, 96vw)',
           maxHeight: '90vh',
           background: '#FFFFFF',
           borderRadius: 10,
@@ -401,13 +406,13 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
               Sanger Browser Setup Wizard
             </div>
             <div style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
-              Step {step} of 3 &bull; Local browser processing (no data uploaded)
+              Step {step} of 4 &bull; Local browser processing (no server upload)
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            title="Close wizard without clearing active session"
+            title="Close wizard"
             style={{
               border: 'none',
               background: 'transparent',
@@ -420,7 +425,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
           </button>
         </div>
 
-        {/* 3-Step Navigation Bar */}
+        {/* 4-Step Progress Bar */}
         <div
           style={{
             display: 'flex',
@@ -429,51 +434,37 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
             fontSize: 12,
           }}
         >
-          {[
-            { num: 1, label: '1. Source Selection' },
-            { num: 2, label: '2. Data Selection' },
-            { num: 3, label: '3. Confirmation' },
-          ].map((s) => (
-            <div
-              key={s.num}
-              onClick={() => {
-                if (s.num === 1 || s.num === 2 || (s.num === 3 && canProceedStep2)) {
-                  setStep(s.num as 1 | 2 | 3);
-                }
-              }}
-              style={{
-                flex: 1,
-                padding: '9px 14px',
-                cursor: 'pointer',
-                fontWeight: step === s.num ? 700 : 500,
-                color: step === s.num ? '#1D4ED8' : '#64748B',
-                borderBottom: step === s.num ? '2px solid #2563EB' : '2px solid transparent',
-                textAlign: 'center',
-              }}
-            >
-              {s.label}
-            </div>
-          ))}
+          {stepsMeta.map((s) => {
+            const active = step === s.num;
+            const allowed = canJumpToStep(s.num);
+            return (
+              <div
+                key={s.num}
+                onClick={() => {
+                  if (allowed) {
+                    setErrMsg('');
+                    setStep(s.num);
+                  }
+                }}
+                style={{
+                  flex: 1,
+                  padding: '10px 8px',
+                  textAlign: 'center',
+                  cursor: allowed ? 'pointer' : 'not-allowed',
+                  fontWeight: active ? 700 : 500,
+                  color: active ? '#1D4ED8' : allowed ? '#334155' : '#94A3B8',
+                  borderBottom: active ? '2px solid #2563EB' : '2px solid transparent',
+                  background: active ? '#F8FAFC' : '#FFFFFF',
+                }}
+              >
+                {s.label}
+              </div>
+            );
+          })}
         </div>
 
         {/* Body */}
         <div style={{ padding: 20, overflowY: 'auto', flex: 1 }}>
-          {hasExistingSession && (
-            <div
-              style={{
-                background: '#F0F9FF',
-                border: '1px solid #BAE6FD',
-                color: '#0369A1',
-                padding: '8px 12px',
-                borderRadius: 6,
-                fontSize: 12,
-                marginBottom: 12,
-              }}
-            >
-              Active session detected ({activeSessionSamples.length} sample(s) loaded). Closing this wizard preserves your current workspace; use <strong>New Session</strong> in the header to reset everything.
-            </div>
-          )}
-
           {errMsg && (
             <div
               style={{
@@ -483,7 +474,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
                 padding: '8px 12px',
                 borderRadius: 6,
                 fontSize: 12,
-                marginBottom: 12,
+                marginBottom: 14,
               }}
             >
               {errMsg}
@@ -499,364 +490,249 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
                 padding: '8px 12px',
                 borderRadius: 6,
                 fontSize: 12,
-                marginBottom: 12,
+                marginBottom: 14,
               }}
             >
               {busyMsg}
             </div>
           )}
 
-          {/* STEP 1: SOURCE SELECTION */}
+          {/* STEP 1: Source Selection & Mandatory Ploidy Selection */}
           {step === 1 && (
             <div>
-              {/* Project Name Input */}
-              <div
-                style={{
-                  background: '#F8FAFC',
-                  border: '1px solid #CBD5E1',
-                  borderRadius: 8,
-                  padding: 12,
-                  marginBottom: 16,
-                }}
-              >
-                <label
-                  htmlFor="wizard-project-name"
-                  style={{
-                    display: 'block',
-                    fontSize: 12,
-                    fontWeight: 700,
-                    color: '#0F172A',
-                    marginBottom: 6,
-                  }}
-                >
-                  Project Name
-                </label>
-                <div style={{ display: 'flex', gap: 8 }}>
+              {typeof projectName === 'string' && onProjectNameChange && (
+                <div style={{ marginBottom: 14 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: '#0F172A', marginBottom: 4 }}>
+                    Project Name
+                  </div>
                   <input
-                    id="wizard-project-name"
                     type="text"
-                    value={wizardProjectName}
-                    onChange={(e) => setWizardProjectName(e.target.value)}
-                    placeholder={formatDefaultProjectName()}
+                    value={projectName}
+                    onChange={(e) => onProjectNameChange(e.target.value)}
+                    placeholder="Untitled Project"
                     style={{
-                      flex: 1,
+                      width: '100%',
                       padding: '6px 10px',
-                      borderRadius: 5,
-                      border: '1px solid #94A3B8',
+                      borderRadius: 6,
+                      border: '1px solid #CBD5E1',
                       fontSize: 13,
-                      background: '#FFFFFF',
-                      color: '#0F172A',
                     }}
                   />
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    style={{ fontSize: 11, padding: '4px 10px', whiteSpace: 'nowrap' }}
-                    title="Reset to current system date & time"
-                    onClick={() => setWizardProjectName(formatDefaultProjectName())}
-                  >
-                    Use Current Time
-                  </button>
                 </div>
-                <div style={{ fontSize: 11, color: '#64748B', marginTop: 5 }}>
-                  Defaults to current system date &amp; time if left unchanged or blank, preventing duplicate project names when reopening bookmarks.
-                </div>
-              </div>
-
+              )}
               <div style={{ fontSize: 13, fontWeight: 700, color: '#0F172A', marginBottom: 8 }}>
-                Choose your sequencing data source:
+                1. Data Source
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 16 }}>
-                <div
-                  onClick={() => setChosenSource('local')}
-                  style={{
-                    padding: 14,
-                    borderRadius: 8,
-                    border: chosenSource === 'local' ? '2px solid #2563EB' : '1px solid #CBD5E1',
-                    background: chosenSource === 'local' ? '#EFF6FF' : '#FFFFFF',
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontWeight: 700, fontSize: 14, color: '#0F172A' }}>
-                    Local Files
-                  </div>
-                  <div style={{ fontSize: 12, color: '#475569', marginTop: 4, lineHeight: 1.45 }}>
-                    Select individual <code>.ab1</code> traces or folders accumulatively, with an optional Reference FASTA file.
-                  </div>
-                </div>
-
-                <div
-                  onClick={() => setChosenSource('database')}
-                  style={{
-                    padding: 14,
-                    borderRadius: 8,
-                    border: chosenSource === 'database' ? '2px solid #2563EB' : '1px solid #CBD5E1',
-                    background: chosenSource === 'database' ? '#EFF6FF' : '#FFFFFF',
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontWeight: 700, fontSize: 14, color: '#0F172A' }}>
-                    Database
-                  </div>
-                  <div style={{ fontSize: 12, color: '#475569', marginTop: 4, lineHeight: 1.45 }}>
-                    Browse a structured local database directory by Dataset, automatically loading its Reference FASTA and notes.
-                  </div>
-                </div>
-              </div>
-
-              {/* Default Sample Ploidy */}
               <div
                 style={{
-                  background: '#F8FAFC',
-                  border: '1px solid #E2E8F0',
-                  borderRadius: 8,
-                  padding: 12,
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(2, 1fr)',
+                  gap: 10,
+                  marginBottom: 18,
                 }}
               >
-                <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                  Default Sample Ploidy
+                <div
+                  onClick={() => setSourceMode('local')}
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: 8,
+                    border: sourceMode === 'local' ? '2px solid #2563EB' : '1px solid #CBD5E1',
+                    background: sourceMode === 'local' ? '#EFF6FF' : '#FFFFFF',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ fontWeight: 700, fontSize: 13, color: '#0F172A' }}>
+                    Local Files / Folder
+                  </div>
+                  <div style={{ fontSize: 11, color: '#64748B', marginTop: 3 }}>
+                    Select or drag-and-drop .ab1 trace files and Reference FASTA files from your computer
+                  </div>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <select
-                    value={globalPloidy ?? 2}
-                    onChange={(e) => setGlobalPloidy(Number(e.target.value))}
-                    style={{ padding: '5px 10px', borderRadius: 5, border: '1px solid #CBD5E1', fontSize: 13 }}
-                  >
-                    <option value={1}>1x (Haploid)</option>
-                    <option value={2}>2x (Diploid)</option>
-                    <option value={3}>3x (Triploid)</option>
-                    <option value={4}>4x (Tetraploid)</option>
-                    <option value={6}>6x (Hexaploid)</option>
-                  </select>
-                  <span style={{ fontSize: 11, color: '#64748B' }}>
-                    Can be customized per sample in the Samples tab or globally in Setting.
-                  </span>
+
+                <div
+                  onClick={() => setSourceMode('database')}
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: 8,
+                    border: sourceMode === 'database' ? '2px solid #2563EB' : '1px solid #CBD5E1',
+                    background: sourceMode === 'database' ? '#EFF6FF' : '#FFFFFF',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ fontWeight: 700, fontSize: 13, color: '#0F172A' }}>
+                    Local Database
+                  </div>
+                  <div style={{ fontSize: 11, color: '#64748B', marginTop: 3 }}>
+                    Browse organized Species &gt; Region &gt; Dataset repository with built-in references
+                  </div>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 18 }}>
-                <button type="button" className="btn-primary" onClick={() => setStep(2)}>
-                  Next: Select Data &rarr;
-                </button>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#0F172A', marginBottom: 4 }}>
+                2. Default Sample Ploidy <span style={{ color: '#DC2626' }}>*</span>
               </div>
-            </div>
-          )}
+              <div style={{ fontSize: 12, color: '#64748B', marginBottom: 10 }}>
+                Required: Choose the expected ploidy before proceeding (no default is pre-selected).
+              </div>
 
-          {/* STEP 2: DATA SELECTION */}
-          {step === 2 && chosenSource === 'local' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {/* Optional Reference FASTA */}
               <div
                 style={{
-                  background: '#F8FAFC',
-                  border: '1px solid #E2E8F0',
-                  borderRadius: 8,
-                  padding: 12,
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(2, 1fr)',
+                  gap: 10,
+                  marginBottom: 12,
+                }}
+              >
+                {ploidyPresets.map((p) => {
+                  const selected = selectedPloidy === p.val;
+                  return (
+                    <div
+                      key={p.val}
+                      onClick={() => {
+                        setSelectedPloidy(p.val);
+                        setCustomPloidyInput('');
+                        setErrMsg('');
+                      }}
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 6,
+                        border: selected ? '2px solid #2563EB' : '1px solid #CBD5E1',
+                        background: selected ? '#EFF6FF' : '#FFFFFF',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 13, color: '#0F172A' }}>
+                        {p.title}
+                      </div>
+                      <div style={{ fontSize: 11, color: '#64748B', marginTop: 2 }}>{p.desc}</div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                <span style={{ color: '#475569' }}>Or custom ploidy (1–16):</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  placeholder="e.g. 6"
+                  value={customPloidyInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setCustomPloidyInput(raw);
+                    const n = parseInt(raw, 10);
+                    if (Number.isFinite(n) && n >= 1 && n <= 16) {
+                      setSelectedPloidy(n);
+                      setErrMsg('');
+                    } else {
+                      setSelectedPloidy(null);
+                    }
+                  }}
+                  style={{
+                    width: 76,
+                    padding: '4px 8px',
+                    borderRadius: 4,
+                    border:
+                      customPloidyInput && selectedPloidy
+                        ? '2px solid #2563EB'
+                        : '1px solid #CBD5E1',
+                  }}
+                />
+                {selectedPloidy !== null && (
+                  <span style={{ color: '#1D4ED8', fontWeight: 600 }}>
+                    Selected: {selectedPloidy}x
+                  </span>
+                )}
+              </div>
+
+              <div
+                style={{
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: 8,
+                  marginTop: 20,
                 }}
               >
-                <div style={{ fontSize: 12 }}>
-                  <strong>Optional Reference FASTA:</strong>{' '}
-                  <span style={{ color: stagedRefFile ? '#059669' : '#64748B', fontWeight: 600 }}>
-                    {stagedRefFile ? stagedRefFile.name : 'None (Auto Consensus)'}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    style={{ fontSize: 12, padding: '4px 10px' }}
-                    onClick={() => refInputRef.current?.click()}
-                  >
-                    {stagedRefFile ? 'Replace FASTA' : 'Choose FASTA'}
-                  </button>
-                  {stagedRefFile && (
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ fontSize: 12, padding: '4px 8px' }}
-                      onClick={() => setStagedRefFile(null)}
-                    >
-                      Clear
-                    </button>
-                  )}
-                  <input
-                    ref={refInputRef}
-                    type="file"
-                    accept=".fa,.fasta,.fna,.txt"
-                    style={{ display: 'none' }}
-                    onChange={(e) => {
-                      if (e.target.files?.[0]) setStagedRefFile(e.target.files[0]);
-                      e.target.value = '';
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* Accumulative AB1 / Folder Controls */}
-              <div
-                style={{
-                  background: '#FFFFFF',
-                  border: '1px solid #CBD5E1',
-                  borderRadius: 8,
-                  padding: 12,
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      style={{ fontSize: 12, padding: '5px 12px', fontWeight: 600 }}
-                      onClick={() => ab1InputRef.current?.click()}
-                    >
-                      + Add AB1 Files
-                    </button>
-                    <input
-                      ref={ab1InputRef}
-                      type="file"
-                      multiple
-                      accept=".ab1,.abi,.scf"
-                      style={{ display: 'none' }}
-                      onChange={(e) => {
-                        if (e.target.files && e.target.files.length > 0) {
-                          void handleAddAb1Files(e.target.files);
-                        }
-                        e.target.value = '';
-                      }}
-                    />
-
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ fontSize: 12, padding: '5px 12px' }}
-                      onClick={() => void handleAddFolder()}
-                    >
-                      + Add Folder
-                    </button>
-                    <input
-                      ref={folderInputRef}
-                      type="file"
-                      multiple
-                      // @ts-ignore
-                      webkitdirectory=""
-                      directory=""
-                      style={{ display: 'none' }}
-                      onChange={(e) => {
-                        if (e.target.files && e.target.files.length > 0) {
-                          void handleFallbackFolderInput(e.target.files);
-                        }
-                        e.target.value = '';
-                      }}
-                    />
-                  </div>
-
-                  <div style={{ fontSize: 12, fontWeight: 600, color: '#0F172A' }}>
-                    Staged files: {stagedFiles.length}
-                  </div>
-                </div>
-
-                {hasExistingSession && activeSessionSource === 'local' && (
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#334155', marginBottom: 8 }}>
-                    <input
-                      type="checkbox"
-                      checked={appendToExisting}
-                      onChange={(e) => setAppendToExisting(e.target.checked)}
-                    />
-                    <span>Append to currently loaded {activeSessionSamples.length} sample(s) instead of replacing</span>
-                  </label>
-                )}
-
-                {/* Staged File List */}
-                <div
-                  style={{
-                    maxHeight: 200,
-                    overflowY: 'auto',
-                    border: '1px solid #E2E8F0',
-                    borderRadius: 6,
-                    background: '#F8FAFC',
-                  }}
-                >
-                  {stagedFiles.length === 0 ? (
-                    <div style={{ padding: 20, textAlign: 'center', color: '#64748B', fontSize: 12 }}>
-                      No files selected yet. Click <strong>+ Add AB1 Files</strong> or <strong>+ Add Folder</strong> multiple times to accumulate samples.
-                    </div>
-                  ) : (
-                    stagedFiles.map((sf, idx) => (
-                      <div
-                        key={sf.key}
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          padding: '6px 10px',
-                          borderBottom: '1px solid #E2E8F0',
-                          background: '#FFFFFF',
-                          fontSize: 12,
-                        }}
-                      >
-                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          <span style={{ color: '#94A3B8', marginRight: 6 }}>{idx + 1}.</span>
-                          <strong>{sf.displayName}</strong>{' '}
-                          <span style={{ color: '#64748B', fontSize: 11 }}>({sf.file.name})</span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setStagedFiles((prev) => prev.filter((item) => item.key !== sf.key))
-                          }
-                          style={{
-                            border: 'none',
-                            background: 'transparent',
-                            color: '#DC2626',
-                            cursor: 'pointer',
-                            fontSize: 12,
-                            fontWeight: 600,
-                            padding: '2px 6px',
-                          }}
-                          title="Remove from staged list"
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
-                <button type="button" className="btn-secondary" onClick={() => setStep(1)}>
-                  &larr; Back
+                <button type="button" className="btn-secondary" onClick={onClose}>
+                  Cancel
                 </button>
                 <button
                   type="button"
                   className="btn-primary"
-                  disabled={!canProceedStep2}
-                  onClick={() => setStep(3)}
+                  disabled={!hasPloidy}
+                  style={{ opacity: hasPloidy ? 1 : 0.5, cursor: hasPloidy ? 'pointer' : 'not-allowed' }}
+                  onClick={handleStep1Next}
                 >
-                  Next: Review &amp; Confirm &rarr;
+                  {sourceMode === 'database'
+                    ? 'Open Database Browser →'
+                    : 'Next: Ab1 files →'}
                 </button>
               </div>
             </div>
           )}
 
-          {step === 2 && chosenSource === 'database' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  style={{ fontSize: 12, padding: '6px 12px', fontWeight: 600 }}
-                  onClick={() => void handlePickDatabaseFolder()}
-                >
-                  {dbRootName ? `Database Root: ${dbRootName} (Change)` : 'Select Database Root Folder'}
-                </button>
+          {/* STEP 2: Ab1 files (Drag & Drop + Staged files reorder & CTRL selection) */}
+          {step === 2 && (
+            <div>
+              {/* Dropzone */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setAb1DropActive(true);
+                }}
+                onDragLeave={() => setAb1DropActive(false)}
+                onDrop={async (e) => {
+                  e.preventDefault();
+                  setAb1DropActive(false);
+                  const dropped = await readDroppedEntries(e.dataTransfer);
+                  addIncomingAb1Files(dropped);
+                }}
+                style={{
+                  border: ab1DropActive ? '2px dashed #2563EB' : '2px dashed #CBD5E1',
+                  background: ab1DropActive ? '#EFF6FF' : '#F8FAFC',
+                  borderRadius: 8,
+                  padding: '16px 14px',
+                  textAlign: 'center',
+                  marginBottom: 14,
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                <div style={{ fontSize: 13, fontWeight: 600, color: '#1E293B' }}>
+                  Drag &amp; drop <code>.ab1</code> / <code>.abi</code> / <code>.scf</code> files or folders here
+                </div>
+                <div style={{ fontSize: 11, color: '#64748B', marginTop: 4, marginBottom: 10 }}>
+                  Or choose files / folders using the buttons below
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'center', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => ab1InputRef.current?.click()}
+                  >
+                    + Add .ab1 Files
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleFolderPick}
+                  >
+                    + Add Folder
+                  </button>
+                </div>
                 <input
-                  ref={dbFallbackInputRef}
+                  ref={ab1InputRef}
+                  type="file"
+                  multiple
+                  accept=".ab1,.abi,.scf"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    if (e.target.files) addIncomingAb1Files(Array.from(e.target.files));
+                    e.target.value = '';
+                  }}
+                />
+                <input
+                  ref={folderInputRef}
                   type="file"
                   multiple
                   // @ts-ignore
@@ -864,153 +740,420 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
                   directory=""
                   style={{ display: 'none' }}
                   onChange={(e) => {
-                    if (e.target.files && e.target.files.length > 0) {
-                      handleFallbackDatabaseFolder(e.target.files);
+                    if (e.target.files) {
+                      const all = Array.from(e.target.files);
+                      addIncomingAb1Files(all);
+                      const fastas = all.filter((f) => FASTA_RE.test(f.name));
+                      if (fastas.length > 0) addIncomingFastaFiles(fastas);
                     }
                     e.target.value = '';
                   }}
                 />
-
-                <input
-                  type="text"
-                  placeholder="Filter datasets..."
-                  value={dbSearch}
-                  onChange={(e) => setDbSearch(e.target.value)}
-                  style={{ padding: '5px 8px', fontSize: 12, borderRadius: 5, border: '1px solid #CBD5E1', width: 220 }}
-                />
               </div>
 
+              {/* Staged Files List */}
               <div
                 style={{
-                  maxHeight: 220,
-                  overflowY: 'auto',
-                  border: '1px solid #CBD5E1',
-                  borderRadius: 6,
-                  background: '#F8FAFC',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: 6,
                 }}
               >
-                {filteredDatasets.length === 0 ? (
-                  <div style={{ padding: 20, textAlign: 'center', color: '#64748B', fontSize: 12 }}>
-                    Select a database root folder to index available datasets.
-                  </div>
-                ) : (
-                  filteredDatasets.map((ds) => {
-                    const active = selectedDataset?.id === ds.id;
-                    return (
-                      <div
-                        key={ds.id}
-                        onClick={() => setSelectedDsId(ds.id)}
-                        style={{
-                          padding: '8px 12px',
-                          borderBottom: '1px solid #E2E8F0',
-                          background: active ? '#EFF6FF' : '#FFFFFF',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                        }}
-                      >
-                        <div>
-                          <div style={{ fontWeight: 700, fontSize: 13, color: '#0F172A' }}>
-                            {ds.datasetName}
-                          </div>
-                          <div style={{ fontSize: 11, color: '#64748B' }}>
-                            Region: {ds.regionName} &bull; Ref: {ds.refFileName || 'Auto Consensus'}
-                          </div>
-                        </div>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 600,
-                            padding: '2px 8px',
-                            borderRadius: 10,
-                            background: '#E2E8F0',
-                            color: '#334155',
-                          }}
-                        >
-                          {ds.ab1Count} .ab1
-                        </span>
-                      </div>
-                    );
-                  })
+                <div style={{ fontSize: 12, fontWeight: 700, color: '#1E293B' }}>
+                  Staged files ({stagedAb1.length})
+                  <span style={{ fontWeight: 400, color: '#64748B', marginLeft: 8 }}>
+                    Drag rows to reorder &bull;{' '}
+                    {requiresCtrl ? (
+                      <span style={{ color: ctrlCount > 0 ? '#059669' : '#DC2626', fontWeight: 600 }}>
+                        Select Control (CTRL) required ({ctrlCount} selected)
+                      </span>
+                    ) : (
+                      <span>Single sample (CTRL optional)</span>
+                    )}
+                  </span>
+                </div>
+                {stagedAb1.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: '2px 8px', fontSize: 11 }}
+                    onClick={() => setStagedAb1([])}
+                  >
+                    Clear all
+                  </button>
                 )}
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
-                <button type="button" className="btn-secondary" onClick={() => setStep(1)}>
+              {stagedAb1.length === 0 ? (
+                <div
+                  style={{
+                    border: '1px solid #E2E8F0',
+                    borderRadius: 6,
+                    padding: 18,
+                    textAlign: 'center',
+                    color: '#94A3B8',
+                    fontSize: 12,
+                  }}
+                >
+                  No files staged yet.
+                </div>
+              ) : (
+                <div
+                  style={{
+                    border: '1px solid #E2E8F0',
+                    borderRadius: 6,
+                    maxHeight: 230,
+                    overflowY: 'auto',
+                  }}
+                >
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                    <thead>
+                      <tr style={{ background: '#F8FAFC', borderBottom: '1px solid #E2E8F0', color: '#475569' }}>
+                        <th style={{ padding: '6px', width: 32, textAlign: 'center' }}>#</th>
+                        <th style={{ padding: '6px', width: 54, textAlign: 'center' }}>CTRL</th>
+                        <th style={{ padding: '6px 8px', textAlign: 'left' }}>File Name</th>
+                        <th style={{ padding: '6px 8px', width: 70, textAlign: 'right' }}>Size</th>
+                        <th style={{ padding: '6px', width: 36, textAlign: 'center' }}></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {stagedAb1.map((item, idx) => (
+                        <tr
+                          key={item.uid}
+                          draggable
+                          onDragStart={() => setDragAb1Idx(idx)}
+                          onDragOver={(e) => e.preventDefault()}
+                          onDrop={() => {
+                            if (dragAb1Idx !== null && dragAb1Idx !== idx) {
+                              reorderStagedAb1(dragAb1Idx, idx);
+                            }
+                            setDragAb1Idx(null);
+                          }}
+                          style={{
+                            borderBottom: '1px solid #F1F5F9',
+                            background: item.ctl ? '#F0FDF4' : '#FFFFFF',
+                            cursor: 'grab',
+                          }}
+                        >
+                          <td style={{ padding: '6px', textAlign: 'center', color: '#94A3B8' }}>
+                            ⋮⋮ {idx + 1}
+                          </td>
+                          <td style={{ padding: '6px', textAlign: 'center' }}>
+                            <input
+                              type="checkbox"
+                              checked={item.ctl}
+                              onChange={() => toggleStagedCtrl(item.uid)}
+                              title="Mark as Control (CTRL) reference sample"
+                            />
+                          </td>
+                          <td
+                            style={{
+                              padding: '6px 8px',
+                              fontWeight: item.ctl ? 600 : 400,
+                              color: '#0F172A',
+                            }}
+                          >
+                            {item.name}
+                          </td>
+                          <td style={{ padding: '6px 8px', textAlign: 'right', color: '#64748B' }}>
+                            {(item.size / 1024).toFixed(1)} KB
+                          </td>
+                          <td style={{ padding: '6px', textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={() => removeStagedAb1(item.uid)}
+                              title="Remove file"
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                color: '#94A3B8',
+                                cursor: 'pointer',
+                                fontSize: 13,
+                              }}
+                            >
+                              ✕
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginTop: 18,
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setErrMsg('');
+                    setStep(1);
+                  }}
+                >
                   &larr; Back
                 </button>
                 <button
                   type="button"
                   className="btn-primary"
-                  disabled={!canProceedStep2}
-                  onClick={() => setStep(3)}
+                  disabled={!step2Valid}
+                  style={{
+                    opacity: step2Valid ? 1 : 0.5,
+                    cursor: step2Valid ? 'pointer' : 'not-allowed',
+                  }}
+                  onClick={handleStep2Next}
                 >
-                  Next: Review &amp; Confirm &rarr;
+                  Next: Reference FASTA →
                 </button>
               </div>
             </div>
           )}
 
-          {/* STEP 3: CONFIRMATION */}
+          {/* STEP 3: Reference FASTA (Multiple files & Drag & Drop supported) */}
           {step === 3 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div style={{ fontSize: 14, fontWeight: 700, color: '#0F172A' }}>
-                Confirm Analysis Setup
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#0F172A', marginBottom: 4 }}>
+                Reference FASTA Files (Optional — Multiple Files Supported)
+              </div>
+              <div style={{ fontSize: 12, color: '#64748B', marginBottom: 12 }}>
+                Upload or drag-and-drop one or more <code>.fa</code> / <code>.fasta</code> / <code>.fna</code> files. If omitted, reads will be aligned to an auto-built consensus sequence.
               </div>
 
               <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setFastaDropActive(true);
+                }}
+                onDragLeave={() => setFastaDropActive(false)}
+                onDrop={async (e) => {
+                  e.preventDefault();
+                  setFastaDropActive(false);
+                  const dropped = await readDroppedEntries(e.dataTransfer);
+                  await addIncomingFastaFiles(dropped);
+                }}
                 style={{
-                  background: '#F8FAFC',
-                  border: '1px solid #CBD5E1',
+                  border: fastaDropActive ? '2px dashed #2563EB' : '2px dashed #CBD5E1',
+                  background: fastaDropActive ? '#EFF6FF' : '#F8FAFC',
                   borderRadius: 8,
-                  padding: 14,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 8,
-                  fontSize: 13,
+                  padding: '16px 14px',
+                  textAlign: 'center',
+                  marginBottom: 14,
                 }}
               >
-                <div>
-                  <strong>Project Name:</strong> {resolvedProjectName}
+                <div style={{ fontSize: 13, fontWeight: 600, color: '#1E293B' }}>
+                  Drag &amp; drop one or multiple Reference FASTA files here
                 </div>
-                <div>
-                  <strong>Data Source:</strong>{' '}
-                  {chosenSource === 'local'
-                    ? appendToExisting
-                      ? 'Local Files (Append to existing session)'
-                      : 'Local Files (New batch)'
-                    : `Database (${selectedDataset?.regionName} / ${selectedDataset?.datasetName})`}
+                <div style={{ fontSize: 11, color: '#64748B', marginTop: 4, marginBottom: 10 }}>
+                  All records across uploaded FASTA files will be available in the Reference switcher
                 </div>
-                <div>
-                  <strong>Reference Sequence:</strong>{' '}
-                  {chosenSource === 'local'
-                    ? stagedRefFile?.name || (appendToExisting && activeFastaName ? activeFastaName : 'Auto Consensus')
-                    : selectedDataset?.refFileName || 'Auto Consensus'}
-                </div>
-                <div>
-                  <strong>Samples to Load:</strong>{' '}
-                  {chosenSource === 'local'
-                    ? `${stagedFiles.length} .ab1 trace file(s)`
-                    : `${selectedDataset?.ab1Count || 0} .ab1 trace file(s)`}
-                </div>
-                <div>
-                  <strong>Primary Analysis Settings:</strong>{' '}
-                  Ploidy {globalPloidy ?? 2}x &bull; Trim 5&apos;={settings.trim5}bp, 3&apos;={settings.trim3}bp &bull; Multi-allele threshold={settings.mafMode === 'auto' ? 'Auto' : settings.mafCut}
-                </div>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => fastaInputRef.current?.click()}
+                >
+                  + Choose Reference FASTA File(s)
+                </button>
+                <input
+                  ref={fastaInputRef}
+                  type="file"
+                  multiple
+                  accept=".fa,.fasta,.fna,.txt"
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    if (e.target.files) {
+                      await addIncomingFastaFiles(Array.from(e.target.files));
+                    }
+                    e.target.value = '';
+                  }}
+                />
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
-                <button type="button" className="btn-secondary" onClick={() => setStep(2)}>
+              {stagedFastas.length > 0 && (
+                <div
+                  style={{
+                    border: '1px solid #E2E8F0',
+                    borderRadius: 6,
+                    overflow: 'hidden',
+                    marginBottom: 12,
+                  }}
+                >
+                  <div
+                    style={{
+                      background: '#F8FAFC',
+                      padding: '6px 10px',
+                      borderBottom: '1px solid #E2E8F0',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: '#334155',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                    }}
+                  >
+                    <span>Staged Reference FASTA ({stagedFastas.length} file(s))</span>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ padding: '1px 7px', fontSize: 11 }}
+                      onClick={() => setStagedFastas([])}
+                    >
+                      Clear all
+                    </button>
+                  </div>
+                  {stagedFastas.map((fa) => (
+                    <div
+                      key={fa.uid}
+                      style={{
+                        padding: '8px 10px',
+                        borderBottom: '1px solid #F1F5F9',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        fontSize: 12,
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontWeight: 600, color: '#0F172A' }}>{fa.name}</div>
+                        <div style={{ fontSize: 11, color: '#64748B' }}>
+                          {fa.seqHeaders.length} sequence(s): {fa.seqHeaders.slice(0, 4).join(', ')}
+                          {fa.seqHeaders.length > 4 ? ' ...' : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeStagedFasta(fa.uid)}
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          color: '#94A3B8',
+                          cursor: 'pointer',
+                          fontSize: 14,
+                        }}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginTop: 18,
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setErrMsg('');
+                    setStep(2);
+                  }}
+                >
                   &larr; Back
                 </button>
                 <button
                   type="button"
                   className="btn-primary"
-                  style={{ padding: '7px 18px', fontWeight: 700, fontSize: 13 }}
-                  onClick={() => void handleStartAnalysis()}
+                  onClick={() => {
+                    setErrMsg('');
+                    setStep(4);
+                  }}
                 >
-                  Start Analysis
+                  Next: Confirmation →
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 4: Confirmation */}
+          {step === 4 && (
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#0F172A', marginBottom: 10 }}>
+                Review Configuration &amp; Start Analysis
+              </div>
+
+              <div
+                style={{
+                  background: '#F8FAFC',
+                  border: '1px solid #E2E8F0',
+                  borderRadius: 8,
+                  padding: 14,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#64748B' }}>Source Mode:</span>
+                  <strong style={{ color: '#0F172A' }}>Local Files / Folder</strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#64748B' }}>Default Sample Ploidy:</span>
+                  <strong style={{ color: '#1D4ED8' }}>{selectedPloidy}x</strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#64748B' }}>Staged .ab1 Files (in track order):</span>
+                  <strong style={{ color: '#0F172A' }}>{stagedAb1.length} file(s)</strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#64748B' }}>Control (CTRL) Sample(s):</span>
+                  <strong style={{ color: ctrlCount > 0 ? '#059669' : '#475569' }}>
+                    {ctrlCount > 0
+                      ? stagedAb1
+                          .filter((x) => x.ctl)
+                          .map((x) => x.name)
+                          .join(', ')
+                      : 'None (Single-sample mode)'}
+                  </strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#64748B' }}>Reference FASTA:</span>
+                  <strong style={{ color: '#0F172A' }}>
+                    {stagedFastas.length > 0
+                      ? `${stagedFastas.length} file(s) (${stagedFastas.reduce(
+                          (acc, f) => acc + f.seqHeaders.length,
+                          0
+                        )} sequences)`
+                      : 'None (Use auto-consensus)'}
+                  </strong>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginTop: 20,
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setErrMsg('');
+                    setStep(3);
+                  }}
+                >
+                  &larr; Back
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={handleStartAnalysis}
+                >
+                  Start Analysis &rarr;
                 </button>
               </div>
             </div>

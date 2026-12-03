@@ -24,7 +24,7 @@ export type ActiveTab =
   | 'sites'
   | 'heatmap'
   | 'samples'
-  | 'setting';
+  | 'setting' | 'variants';
 
 export type WorkspaceView = 'home' | 'analysis';
 
@@ -49,6 +49,8 @@ export const useDisplayStore = create<DisplayState>((set) => ({
   activeTab: 'samples',
   center: 50,
   span: 35,
+  targetBaseWidthPx: 18,
+  baseLetterMode: 'major',
 
   // Chromatogram defaults (matching R defaults)
   showLetters: true,

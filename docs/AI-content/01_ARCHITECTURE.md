@@ -1,46 +1,21 @@
 # 01 — System Architecture
 
-## 1. Dual-Store State & Workspace View Architecture
-To prevent expensive bioinformatics recalculations during UI interactions, state is partitioned into two Zustand stores:
+## 1. Dual-Store State Separation
+To prevent expensive sequence alignment or variant calling during interactive panning, zooming, or sample renaming, state is strictly partitioned across two Zustand stores:
+- **`useAnalysisStore` (`src/store/analysisStore.ts`)**: Holds parsed `Ab1Core` records, `AlignmentBundle`, `VariantResult`, `PrimerHit[]`, biological `SampleMeta` (`use`, `ctl`, `ploidy`), and `AnalysisSettings`. Mutations here trigger worker/pipeline recomputation.
+- **`useDisplayStore` (`src/store/displayStore.ts`)**: Holds `workspaceView` (`'home' | 'analysis'`), `workspacePanelOpen`, `activeTab` (`'chromatogram' | 'sites' | 'heatmap' | 'variants' | 'samples' | 'setting'`), viewport (`center`, `span`), plot styling (`trackPx`, `gain`, `scale`, `lwd`, `gap`, font sizes), and UI-only sample ordering/selection. Mutations trigger 60fps canvas redraws with zero bioinformatics recomputation.
 
-1. **`useAnalysisStore` (`src/store/analysisStore.ts`)**:
-   - Holds session identity (`sessionId`, `activeRequestId`, `sourceMode`), raw parsed traces (`cores`), `alignment`, `fastaEntries`, `samples`, `settings`, `variantResult`, and `primerHits`.
-   - Mutations to biological parameters (`updateAnalysisSettings`, `updateSampleBio`, `setGlobalPloidy`, `hideSelectedSamples`, `showSelectedSamples`, `applyEstimatedPloidyAll`) automatically dispatch `CALL_VARIANTS` to the Web Worker (or fall back synchronously to `callVariants`).
-   - Display-only sample mutations (`updateSampleDisplayOnly`, `reorderSamples`, `sortSamplesAZ`, `sortSamplesBySimilarity`, `trimCommonPrefixSuffix`, `findReplaceSampleNames`) mutate `samples` without invoking variant calling.
+## 2. Web Worker Pipeline (`src/workers/bio.worker.ts`)
+- Executes binary trace parsing (`parseTraceFile`), Gotoh alignment (`alignReads`), and 5-stage variant calling (`callVariants`) off the main thread.
+- Maintains incremental `cores` and `alignment` caches for delta-append trace ingestion and enforces `(sessionId, requestId)` monotonically increasing tokens to discard stale worker responses.
 
-2. **`useDisplayStore` (`src/store/displayStore.ts`)**:
-   - Holds top-level workspace routing (`workspaceView: 'home' | 'analysis'`, defaulting to `'home'`), left drawer visibility (`workspacePanelOpen: boolean`, defaulting to `false`), `activeTab` (`'chromatogram' | 'sites' | 'heatmap' | 'samples' | 'setting'`), viewport coordinates (`center`, `span`), plot dimensions (`trackPx`, `hmPx`, `stPx`, `stW`), gain, line widths, font sizes, and site filters (`hmFilter`, `spFilter`).
-   - Updates trigger immediate Canvas/UI updates with zero worker traffic.
+## 3. Unified Vector Rendering Engine (`src/utils/vectorCanvas.ts`)
+- **`VectorDrawContext` Interface**: Abstracts 2D drawing primitives (`moveTo`, `lineTo`, `stroke`, `fillRect`, `strokeRect`, `fillText`, `setLineDash`, `clip`, etc.) across three backends:
+  1. **On-Screen HTML5 Canvas**: High-DPR screen rendering plus screen-only interactive overlays (red center-position triangle indicator at `layout.hdrH - 29` and hover signal tooltip).
+  2. **`SvgVectorContext`**: Generates clean, editable XML `<svg>` vector files.
+  3. **`PdfVectorContext`**: Generates raw PDF 1.4 vector streams without external dependencies or rasterization.
 
-## 2. Project & Bookmark Persistence Lifecycle
-Three isolated IndexedDB databases manage client-side persistence across reloads:
-1. **`sanger_browser_session_v1` (`sessionPersistence.ts`)**: Auto-saves the active workspace state on a 400 ms debounce. On startup (`F5`), `App.tsx` loads this snapshot into `recoveredSnapshot` without forcing navigation, allowing `WorkspaceHome` to display a non-intrusive **Restore / Start Fresh** bar.
-2. **`sanger_browser_projects_v1` (`projectStorage.ts`)**: Stores up to 15 `RecentProjectEntry` records containing the full `SangerProjectFileV1` JSON snapshot plus optional `FileSystemDirectoryHandle` / `FileSystemFileHandle` references for zero-click trace reloading.
-3. **`sanger_browser_bookmarks_v1` (`bookmarkStorage.ts`)**: Stores up to 30 `RecentBookmarkEntry` records containing locus coordinates (`chrom`, `pos`, `span`, `activeTab`, `variantSummary`), user notes, and an embedded `projectSnapshot` (`SangerProjectFileV1`) so opening any bookmark from `WorkspaceHome` or `WorkspacePanel` restores the exact project context and jumps straight to the target locus.
-
-## 3. Web Worker Pipeline & Session Caching (`src/workers/bio.worker.ts`)
-All heavy binary parsing, sequence alignment, and variant calling run inside a dedicated module Web Worker (`bio.worker.ts`):
-
-- **Stateful Worker Cache**: The worker retains `cachedSessionId`, `cachedCores`, and `cachedAlignment` in memory.
-  - `PARSE_AND_ALIGN`: Clears cache, parses incoming `ArrayBuffer`s (transferred zero-copy via `Transferable`), aligns all reads, estimates ploidy, and calls variants.
-  - `APPEND_AND_ALIGN`: Parses only newly added files, merges into `cachedCores`, re-aligns combined reads, and returns only `addedCores` (`isDeltaCores: true`) to minimize structured-clone overhead.
-  - `REALIGN_ONLY`: Re-runs `alignAllReads` and `callVariants` using `cachedCores` when the user switches FASTA reference entries, modifies `trim5`/`trim3`, or deletes samples (`keepIds`).
-  - `CALL_VARIANTS`: Re-runs `callVariants` directly against `cachedAlignment` when ploidy, control flags (`ctl`), sample visibility (`use`), or variant thresholds (`mafMode`, `mafCut`, `detectMixed`, `detectIndel`, `minFrac`) change.
-- **Stale-Result Protection**: `App.tsx` increments `activeRequestId` on every dispatch and ignores any `PROGRESS`, `COMPLETE`, or `VARIANTS_COMPLETE` message whose `(sessionId, requestId)` does not match the current store.
-
-## 4. Decoupled Dispatch Bridge (`src/utils/storeBridge.ts`)
-Child components (`StartupWizardModal`, `SamplesTabView`) do not hold direct references to the `Worker` instance. Instead, `App.tsx` registers two callbacks on mount:
-- `registerWorkerDispatcher(...)` -> `dispatchAb1FilesToStore(...)`
-- `registerVariantWorkerDispatcher(...)` -> invoked inside `analysisStore` actions.
-
-## 5. Trace-to-Coordinate Warping (`src/utils/traceWarp.ts`)
-Sanger trace samples are evenly spaced in time, whereas aligned bases have variable spacing and unmapped insertions (`NO_COORD`).
-- `getReadWarp(rd)` builds a `WeakMap`-cached `WarpTable` (`ct: Float64Array`, `x: Float64Array`) from strictly monotonically increasing `(peakPos, coord)` anchors.
-- Interior trace points are piecewise-linearly interpolated between mapped peaks; leading/trailing overhangs are linearly extrapolated using the median trace-steps-per-base slope.
-- `getTraceWindow(ct, cLo, cHi)` uses binary search (`lower_bound` / `upper_bound`) to slice visible trace samples in $O(\log N)$ time.
-
-## 6. Unified Vector Rendering (`src/utils/vectorCanvas.ts`)
-All three graphical views (`ChromatogramCanvas`, `HeatmapView`, `SitePanelsView`) draw against the `VectorDrawContext` interface, which is implemented by:
-- Native `CanvasRenderingContext2D` (screen rendering & high-DPI PNG export)
-- `SvgVectorContext` (generates standalone XML `<svg>` with `<clipPath>` and rotated `<text>`)
-- `PdfVectorContext` (generates raw PDF 1.4 byte streams with Type1 Helvetica/Helvetica-Bold fonts, transformation matrices `Tm`, and white-premixed alpha fills)
+## 4. Client-Side Persistence Layers (IndexedDB & File System Access API)
+- **Session Persistence (`sessionPersistence.ts`)**: Auto-saves active workspace state to IndexedDB (`sanger_browser_session_v1`) and surfaces a non-destructive recovery banner (`Restore` / `Start Fresh`) on `WorkspaceHome`.
+- **Project & Bookmark Storage (`projectStorage.ts`, `bookmarkStorage.ts`)**: Stores recent project metadata and full self-contained `.sanger-bookmark.json` snapshots in IndexedDB (`sanger_browser_projects_v1`, `sanger_browser_bookmarks_v1`), supporting bidirectional navigation between `WorkspaceHome`, `WorkspacePanel`, and the active locus viewport.
+- **Folder Note Sync (`noteStorage.ts`)**: Reads and writes `.sanger_notes.json` inside opened local trace directories via File System Access API, with `localStorage` fallback.
