@@ -1,3 +1,4 @@
+import { BaseLetterMode } from '../utils/baseCallDisplay';
 export interface VariantFilterState {
   draftMin: string;
   draftMax: string;
@@ -24,11 +25,12 @@ export type ActiveTab =
   | 'sites'
   | 'heatmap'
   | 'samples'
-  | 'setting' | 'variants';
+  | 'setting';
 
 export type WorkspaceView = 'home' | 'analysis';
 
 interface DisplayState extends DisplaySettings {
+  setLetterMode: (mode: 'off' | 'major' | 'mirror') => void;
   workspaceView: WorkspaceView;
   workspacePanelOpen: boolean;
   activeTab: ActiveTab;
@@ -49,11 +51,11 @@ export const useDisplayStore = create<DisplayState>((set) => ({
   activeTab: 'samples',
   center: 50,
   span: 35,
-  targetBaseWidthPx: 18,
-  baseLetterMode: 'major',
 
   // Chromatogram defaults (matching R defaults)
   showLetters: true,
+  letterMode: 'major',
+  targetBaseWidthPx: 18,
   showVar: true,
   trackPx: 55,
   gain: 1,
@@ -65,6 +67,7 @@ export const useDisplayStore = create<DisplayState>((set) => ({
 
   // Site Panels defaults
   stLetters: true,
+  stLetterMode: 'major',
   stScale: 'cell',
   stFlank: 1,
   stPx: 55,
@@ -93,6 +96,7 @@ export const useDisplayStore = create<DisplayState>((set) => ({
   setWorkspacePanelOpen: (workspacePanelOpen) => set({ workspacePanelOpen }),
   toggleWorkspacePanel: () => set((s) => ({ workspacePanelOpen: !s.workspacePanelOpen })),
   setActiveTab: (activeTab) => set({ activeTab }),
+  setLetterMode: (letterMode) => set({ letterMode }),
   setViewport: (center, span) =>
     set((s) => ({
       center: Math.round(center),

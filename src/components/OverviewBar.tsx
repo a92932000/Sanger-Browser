@@ -1,13 +1,14 @@
 import React, { useEffect, useRef } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
-import { VAR_COL } from '../types/sanger';
+import { VAR_COL, VariantType, isMapped } from '../types/sanger';
+import { resolveBaseCallPair } from '../utils/baseCallDisplay';
 
 const VAR_DARK: Record<string, string> = {
-  SNP: '#D97706',
-  DEL: '#BE185D',
-  INS: '#7C3AED',
-  MIX: '#EA580C',
+  SNP: '#C99A00',
+  DEL: '#C2185B',
+  INS: '#7E4BB5',
+  MIX: '#E07000',
 };
 
 const ANNOT_PAL = [
@@ -26,8 +27,8 @@ export const OverviewBar: React.FC = () => {
   const alignment = useAnalysisStore((s) => s.alignment);
   const samples = useAnalysisStore((s) => s.samples);
   const variantResult = useAnalysisStore((s) => s.variantResult);
-  const settings = useAnalysisStore((s) => s.settings);
   const primerHits = useAnalysisStore((s) => s.primerHits);
+  const settings = useAnalysisStore((s) => s.settings);
 
   const center = useDisplayStore((s) => s.center);
   const span = useDisplayStore((s) => s.span);
@@ -47,7 +48,7 @@ export const OverviewBar: React.FC = () => {
     const rect = canvas.getBoundingClientRect();
     const W = Math.max(400, rect.width || 1000);
     const nr = Math.max(1, active.length);
-    const rowH = Math.max(6, Math.min(10, Math.floor(54 / nr)));
+    const rowH = Math.max(8, Math.min(11, Math.floor(68 / nr)));
     const topPad = 14;
     const annotH = hasAnnotLane ? 10 : 0;
     const axisH = 18;
@@ -64,70 +65,48 @@ export const OverviewBar: React.FC = () => {
 
     let minC = variantResult.cmin;
     let maxC = variantResult.cmax;
+    active.forEach((s) => {
+      const rd = alignment.reads[s.id];
+      if (!rd || !rd.ok) return;
+      for (let i = 0; i < rd.coord.length; i++) {
+        const c = rd.coord[i];
+        if (isMapped(c)) {
+          if (c < minC) minC = c;
+          if (c > maxC) maxC = c;
+        }
+      }
+    });
     if (hasAnnotLane) {
       primerHits.forEach((h) => {
         if (h.start < minC) minC = h.start;
         if (h.end > maxC) maxC = h.end;
       });
     }
-    const padBases = Math.max(1, (maxC - minC) * 0.01);
+
+    const padBases = Math.max(2, (maxC - minC) * 0.015);
     const xLo = minC - padBases;
     const xHi = maxC + padBases;
-    const padL = 8;
-    const padR = 8;
-    const plotW = W - padL - padR;
+    const padL = 14;
+    const padR = 14;
+    const plotW = Math.max(20, W - padL - padR);
 
-    const coordToX = (c: number) => padL + ((c - xLo) / Math.max(1, xHi - xLo)) * plotW;
+    const coordToX = (c: number) =>
+      padL + ((c - xLo) / Math.max(1, xHi - xLo)) * plotW;
 
-    // 1. 頂部變異位點總覽刻度線
+    // 1. 頂部變異位點位置細刻度
     variantResult.sites.forEach((site) => {
       const vx = coordToX(site.pos);
       ctx.strokeStyle = VAR_DARK[site.type] || VAR_COL[site.type] || '#D97706';
-      ctx.lineWidth = 1.3;
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.moveTo(vx, 2);
-      ctx.lineTo(vx, topPad - 2);
+      ctx.moveTo(vx, 3);
+      ctx.lineTo(vx, topPad - 3);
       ctx.stroke();
     });
 
-    // 預先計算每個 variant site 的 CTRL 基準基因型
-    const explicitControls = active.filter((s) => s.ctl);
-    const hasExplicitCtrl = explicitControls.length > 0;
-    const isAutoMaf = (settings?.mafMode ?? 'auto') === 'auto';
-    const customCutPct = (settings?.mafCut ?? 0.2) * 100;
+    // 2. 各樣本覆蓋條與 3' 尾端延伸三角形（CTRL 為淺灰，非 CTRL 統一為淡藍色）
+    const tipLen = Math.max(6, Math.min(9, rowH * 0.85));
 
-    const siteCtrlBaseline = variantResult.sites.map((site) => {
-      const idx = site.pos - variantResult.cmin;
-      if (idx < 0 || idx >= variantResult.L) {
-        return { base: site.ref || '', hasIns: false, maxRatio: 0 };
-      }
-      if (!hasExplicitCtrl) {
-        const consBase = variantResult.cons[idx] || site.ref || '';
-        return { base: consBase, hasIns: false, maxRatio: 0 };
-      }
-      const counts: Record<string, number> = {};
-      let ctrlHasIns = false;
-      let ctrlMaxRatio = 0;
-      for (const c of explicitControls) {
-        const b = variantResult.baseMatrix[c.id]?.[idx] || '';
-        if (b) counts[b] = (counts[b] || 0) + 1;
-        if ((variantResult.insMatrix?.[c.id]?.[idx] ?? 0) > 0) ctrlHasIns = true;
-        const r = variantResult.ratioMatrix[c.id]?.[idx] ?? 0;
-        if (r > ctrlMaxRatio) ctrlMaxRatio = r;
-      }
-      let bestBase = '';
-      let bestCnt = 0;
-      for (const [b, cnt] of Object.entries(counts)) {
-        if (cnt > bestCnt) {
-          bestCnt = cnt;
-          bestBase = b;
-        }
-      }
-      if (!bestBase) bestBase = variantResult.cons[idx] || site.ref || '';
-      return { base: bestBase, hasIns: ctrlHasIns, maxRatio: ctrlMaxRatio };
-    });
-
-    // 2. 各樣本 read 覆蓋範圍條 ＋ 相異於 CTRL 的變異色塊標記
     active.forEach((sample, idx) => {
       const rd = alignment.reads[sample.id];
       if (!rd || !rd.ok || rd.coord.length === 0) return;
@@ -136,7 +115,7 @@ export const OverviewBar: React.FC = () => {
       let rMax = -Infinity;
       for (let i = 0; i < rd.coord.length; i++) {
         const c = rd.coord[i];
-        if (c > 0) {
+        if (isMapped(c)) {
           if (c < rMin) rMin = c;
           if (c > rMax) rMax = c;
         }
@@ -145,62 +124,185 @@ export const OverviewBar: React.FC = () => {
 
       const x1 = coordToX(rMin - 0.5);
       const x2 = coordToX(rMax + 0.5);
-      const y = topPad + idx * rowH + 1;
-      const barH = Math.max(4, rowH - 2);
+      const barH = Math.max(5, rowH - 2);
+      const y = topPad + idx * rowH + (rowH - barH) / 2;
+      const yMid = y + barH / 2;
+      const yBot = y + barH;
 
-      ctx.fillStyle = sample.ctl
-        ? '#BAE6FD'
-        : rd.flipped
-        ? '#FDE68A'
-        : '#DBEAFE';
-      ctx.fillRect(x1, y, Math.max(2, x2 - x1), barH);
+      ctx.fillStyle = sample.ctl ? '#E2E8F0' : '#BAE6FD';
+      ctx.strokeStyle = sample.ctl ? '#94A3B8' : '#7DD3FC';
+      ctx.lineWidth = 0.8;
 
-      if (sample.ctl) {
-        ctx.strokeStyle = '#0284C7';
-        ctx.lineWidth = 0.8;
-        ctx.strokeRect(x1, y, Math.max(2, x2 - x1), barH);
+      ctx.beginPath();
+      if (!rd.flipped) {
+        const bodyRight = Math.max(x1 + 2, x2);
+        ctx.moveTo(x1, y);
+        ctx.lineTo(bodyRight, y);
+        ctx.lineTo(bodyRight + tipLen, yMid);
+        ctx.lineTo(bodyRight, yBot);
+        ctx.lineTo(x1, yBot);
+      } else {
+        const bodyLeft = Math.min(x2 - 2, x1);
+        ctx.moveTo(bodyLeft - tipLen, yMid);
+        ctx.lineTo(bodyLeft, y);
+        ctx.lineTo(x2, y);
+        ctx.lineTo(x2, yBot);
+        ctx.lineTo(bodyLeft, yBot);
       }
-
-      const ploidy = Math.max(1, sample.ploidy || 2);
-      const cutPct = isAutoMaf ? Math.max(10, 50 / ploidy) : customCutPct;
-      const calls = variantResult.baseMatrix[sample.id];
-      const ratios = variantResult.ratioMatrix[sample.id];
-      const insArr = variantResult.insMatrix?.[sample.id];
-
-      variantResult.sites.forEach((site, sIdx) => {
-        if (site.pos < rMin || site.pos > rMax) return;
-        const colIdx = site.pos - variantResult.cmin;
-        if (colIdx < 0 || colIdx >= variantResult.L) return;
-
-        const call = calls?.[colIdx] || '';
-        const ratio = ratios?.[colIdx] ?? 0;
-        const hasIns = (insArr?.[colIdx] ?? 0) > 0;
-        if (!call && ratio <= 0 && !hasIns) return;
-
-        const ctrl = siteCtrlBaseline[sIdx];
-        let differsFromCtrl = false;
-
-        if (sample.ctl && hasExplicitCtrl) {
-          if (call && ctrl.base && call !== ctrl.base) differsFromCtrl = true;
-        } else {
-          if (call && ctrl.base && call !== ctrl.base) {
-            differsFromCtrl = true;
-          } else if (hasIns && !ctrl.hasIns) {
-            differsFromCtrl = true;
-          } else if (ratio >= cutPct && ratio > ctrl.maxRatio + 10) {
-            differsFromCtrl = true;
-          }
-        }
-
-        if (differsFromCtrl) {
-          const vx = coordToX(site.pos);
-          ctx.fillStyle = VAR_DARK[site.type] || '#D97706';
-          ctx.fillRect(vx - 1.3, y, 2.6, barH);
-        }
-      });
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
     });
 
-    // 3. 底部 Find sequences 命中序列彩色標記軌道
+    // 建立每個 sample 在每個基因體座標 pos 的標準化基因型（涵蓋 baseMatrix, rd.p1/sig 與 DEL '-'）
+    const coordToBaseIdx = new Map<string, Map<number, number>>();
+    active.forEach((sample) => {
+      const rd = alignment.reads[sample.id];
+      const map = new Map<number, number>();
+      if (rd && rd.ok) {
+        for (let b = 0; b < rd.coord.length; b++) {
+          const c = rd.coord[b];
+          if (isMapped(c)) map.set(Math.round(c), b);
+        }
+      }
+      coordToBaseIdx.set(sample.id, map);
+    });
+
+    const getSampleGenotype = (sample: (typeof active)[number], gIdx: number): string | null => {
+      const pos = variantResult.cmin + gIdx;
+      const matBase = variantResult.baseMatrix?.[sample.id]?.[gIdx];
+      if (matBase === '-') return 'DEL';
+
+      const rd = alignment.reads[sample.id];
+      const bIdx = coordToBaseIdx.get(sample.id)?.get(pos);
+
+      if (rd && rd.ok && bIdx !== undefined) {
+        const { majorBase, minorBase } = resolveBaseCallPair(
+          rd,
+          bIdx,
+          sample.ploidy || 2,
+          settings,
+          'mirror'
+        );
+        if (majorBase && majorBase !== 'N') {
+          if (majorBase === '-') return 'DEL';
+          if (minorBase && minorBase !== majorBase && minorBase !== 'N' && minorBase !== '-') {
+            return [majorBase, minorBase].sort().join('/');
+          }
+          return majorBase;
+        }
+      }
+
+      if (!matBase || matBase === 'N') return null;
+      const mafCutPct =
+        (settings?.mafMode === 'custom'
+          ? settings.mafCut
+          : Math.max(0.1, 0.5 / Math.max(2, sample.ploidy || 2))) * 100;
+      const rPct = variantResult.ratioMatrix?.[sample.id]?.[gIdx];
+      const mBase = variantResult.minorMatrix?.[sample.id]?.[gIdx];
+      if (
+        Number.isFinite(rPct) &&
+        rPct >= mafCutPct &&
+        mBase &&
+        mBase !== 'N' &&
+        mBase !== '-' &&
+        mBase !== matBase
+      ) {
+        return [matBase, mBase].sort().join('/');
+      }
+      return matBase;
+    };
+
+    // 建立 site 類型查詢表（使已知位點優先套用 SNP / DEL / INS / MIX 顏色）
+    const siteTypeAtPos = new Map<number, VariantType>();
+    variantResult.sites.forEach((site) => {
+      const vType: VariantType = site.type || 'SNP';
+      const sStart = Number(site.pos);
+      let sEnd = sStart;
+      if (vType === 'DEL') {
+        const refStr = String(site.ref || '');
+        const altStr = String(site.alt || '');
+        if (refStr.length > 1) {
+          const delLen =
+            altStr === '-' || altStr === ''
+              ? refStr.length
+              : Math.max(1, refStr.length - altStr.length);
+          sEnd = sStart + delLen - 1;
+        }
+      }
+      for (let p = sStart; p <= sEnd; p++) {
+        siteTypeAtPos.set(p, vType);
+      }
+    });
+
+    const ctlSamples = active.filter((s) => s.ctl);
+
+    // 3. 逐一比對全區段每個座標：只要非 CTRL 樣本之 genotype 與 CTRL 相異，即標示變異顏色
+    for (let gIdx = 0; gIdx < variantResult.L; gIdx++) {
+      const pos = variantResult.cmin + gIdx;
+
+      const ctrlGts = new Set<string>();
+      if (ctlSamples.length > 0) {
+        for (const cs of ctlSamples) {
+          const gt = getSampleGenotype(cs, gIdx);
+          if (gt) ctrlGts.add(gt);
+        }
+      }
+      const ctrlHasIns =
+        ctlSamples.length > 0 &&
+        ctlSamples.some((cs) => (variantResult.insMatrix?.[cs.id]?.[gIdx] || 0) > 0);
+
+      // 若未勾選 CTRL（或 CTRL 未覆蓋此位置），則以群體多數基因型作為基準
+      if (ctrlGts.size === 0) {
+        const counts = new Map<string, number>();
+        for (const s of active) {
+          const gt = getSampleGenotype(s, gIdx);
+          if (gt) counts.set(gt, (counts.get(gt) || 0) + 1);
+        }
+        let bestGt = '';
+        let bestCnt = -1;
+        counts.forEach((cnt, gt) => {
+          if (cnt > bestCnt) {
+            bestCnt = cnt;
+            bestGt = gt;
+          }
+        });
+        if (bestGt) ctrlGts.add(bestGt);
+      }
+
+      if (ctrlGts.size === 0) continue;
+
+      const sx1 = coordToX(pos - 0.5);
+      const sx2 = coordToX(pos + 0.5);
+      const markW = Math.max(2.5, sx2 - sx1);
+      const markX = (sx1 + sx2) / 2 - markW / 2;
+
+      active.forEach((sample, idx) => {
+        if (sample.ctl) return;
+        const rd = alignment.reads[sample.id];
+        if (!rd || !rd.ok) return;
+
+        const gt = getSampleGenotype(sample, gIdx);
+        const sHasIns = (variantResult.insMatrix?.[sample.id]?.[gIdx] || 0) > 0;
+        const hasFrameshift = Boolean(
+          variantResult.events?.some(
+            (ev) => ev.sampleId === sample.id && pos >= ev.lo && pos <= ev.hi
+          )
+        );
+
+        const gtDiff = gt !== null && !ctrlGts.has(gt);
+        const insDiff = ctlSamples.length > 0 && sHasIns !== ctrlHasIns;
+
+        if (gtDiff || insDiff || hasFrameshift) {
+          const barH = Math.max(5, rowH - 2);
+          const y = topPad + idx * rowH + (rowH - barH) / 2;
+          ctx.fillStyle = '#DC2626';
+          ctx.fillRect(markX, y, markW, barH);
+        }
+      });
+    }
+
+    // 4. 底部 Find sequences 命中序列彩色標記軌道
     if (hasAnnotLane) {
       const uniqueNames: string[] = [];
       primerHits.forEach((h) => {
@@ -217,7 +319,7 @@ export const OverviewBar: React.FC = () => {
       });
     }
 
-    // 4. 紅色當前視窗框線
+    // 5. 紅色當前視窗框線
     const viewLo = Math.round(center - (span - 1) / 2);
     const viewHi = viewLo + span - 1;
     const vx1 = coordToX(viewLo - 0.5);
@@ -229,7 +331,7 @@ export const OverviewBar: React.FC = () => {
     ctx.lineWidth = 1.5;
     ctx.strokeRect(vx1, 1, Math.max(3, vx2 - vx1), boxH - 1);
 
-    // 5. 底部座標刻度
+    // 6. 底部座標刻度
     const axisY = boxH + 12;
     ctx.fillStyle = '#475569';
     ctx.font = '10px sans-serif';
@@ -243,7 +345,7 @@ export const OverviewBar: React.FC = () => {
     }
 
     ctx.restore();
-  }, [alignment, variantResult, active, settings, primerHits, showAnnot, center, span]);
+  }, [alignment, variantResult, settings, active, primerHits, showAnnot, center, span]);
 
   if (!alignment || !variantResult) return null;
 
@@ -253,17 +355,28 @@ export const OverviewBar: React.FC = () => {
     const rect = canvas.getBoundingClientRect();
     let minC = variantResult.cmin;
     let maxC = variantResult.cmax;
+    active.forEach((s) => {
+      const rd = alignment.reads[s.id];
+      if (!rd || !rd.ok) return;
+      for (let i = 0; i < rd.coord.length; i++) {
+        const c = rd.coord[i];
+        if (isMapped(c)) {
+          if (c < minC) minC = c;
+          if (c > maxC) maxC = c;
+        }
+      }
+    });
     if (hasAnnotLane) {
       primerHits.forEach((h) => {
         if (h.start < minC) minC = h.start;
         if (h.end > maxC) maxC = h.end;
       });
     }
-    const padBases = Math.max(1, (maxC - minC) * 0.01);
+    const padBases = Math.max(2, (maxC - minC) * 0.015);
     const xLo = minC - padBases;
     const xHi = maxC + padBases;
-    const padL = 8;
-    const plotW = Math.max(10, rect.width - 16);
+    const padL = 14;
+    const plotW = Math.max(20, rect.width - 28);
     const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - padL) / plotW));
     const targetPos = Math.round(xLo + frac * (xHi - xLo));
     setViewport(targetPos);
@@ -275,7 +388,7 @@ export const OverviewBar: React.FC = () => {
         ref={canvasRef}
         onClick={handleClick}
         style={{ width: '100%', display: 'block', cursor: 'pointer' }}
-        title="Overview: colored ticks on each sample bar indicate variants differing from CTRL. Click anywhere to jump."
+        title="Click anywhere on overview bar to jump"
       />
     </div>
   );

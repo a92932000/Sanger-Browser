@@ -17,7 +17,6 @@ import { OverviewBar } from './components/OverviewBar';
 import { ChromatogramCanvas } from './components/ChromatogramCanvas';
 import { SitePanelsView } from './components/SitePanelsView';
 import { HeatmapView } from './components/HeatmapView';
-import { VariantsTabView } from './components/VariantsTabView';
 import { useAnalysisStore, parseMultiFastaEntries, registerVariantWorkerDispatcher } from './store/analysisStore';
 import { useDisplayStore } from './store/displayStore';
 import { ActiveTab } from './store/displayStore';
@@ -573,7 +572,7 @@ export const App: React.FC = () => {
               name: item.displayName,
               use: true,
               sel: false,
-              ctl: Array.isArray((options as any)?.ctrlFlags) ? Boolean((options as any).ctrlFlags[idx]) : (baseSamples.length === 0 && dedup.accepted.length > 1),
+              ctl: options?.ctlFlags ? Boolean(options.ctlFlags[idx]) : (baseSamples.length === 0 && dedup.accepted.length > 1),
               ploidy: defaultPloidy,
               ploidyEst: null,
               relativePath: item.relativePath || undefined,
@@ -2050,7 +2049,6 @@ export const App: React.FC = () => {
           {activeTab === 'chromatogram' && <ChromatogramCanvas />}
           {activeTab === 'sites' && <SitePanelsView />}
           {activeTab === 'heatmap' && <HeatmapView />}
-            {activeTab === 'variants' && <VariantsTabView />}
           {activeTab === 'samples' && (
             <SamplesTabView
               onAddLocalFiles={handleAddLocalFiles}

@@ -136,6 +136,8 @@ export interface DisplaySettings {
 
   // Chromatogram settings
   showLetters: boolean;
+  letterMode: 'off' | 'major' | 'mirror';
+  targetBaseWidthPx: number;
   showVar: boolean;
   trackPx: number;
   gain: number;
@@ -147,6 +149,7 @@ export interface DisplaySettings {
 
   // Site Panels settings
   stLetters: boolean;
+  stLetterMode: 'off' | 'major' | 'mirror';
   stScale: 'cell' | 'site' | 'sample';
   stFlank: number;
   stPx: number;

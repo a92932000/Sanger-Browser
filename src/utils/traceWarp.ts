@@ -7,11 +7,6 @@ export interface WarpTable {
 
 const warpCache = new WeakMap<AlignedRead, WarpTable>();
 
-/**
- * 將原始 trace index 對應至基因體座標：
- * 當相鄰兩個錨點之間存在 Deletion Gap (ay[hi] - ay[lo] > 1.5) 時，
- * 僅在兩側各 0.5 bp 範圍內完成波峰上升/下降沿，中間留出乾淨無訊號缺口。
- */
 export function getReadWarp(rd: AlignedRead): WarpTable {
   const cached = warpCache.get(rd);
   if (cached) return cached;
@@ -50,7 +45,7 @@ export function getReadWarp(rd: AlignedRead): WarpTable {
   const ratios: number[] = [];
   for (let i = 1; i < ax.length; i++) {
     const dc = ay[i] - ay[i - 1];
-    if (dc === 1) ratios.push(ax[i] - ax[i - 1]);
+    if (dc > 0 && dc <= 1.5) ratios.push((ax[i] - ax[i - 1]) / dc);
   }
   ratios.sort((a, b) => a - b);
   const medStep = ratios.length > 0 ? ratios[ratios.length >> 1] : 10;
@@ -67,20 +62,21 @@ export function getReadWarp(rd: AlignedRead): WarpTable {
       if (ax[mid] <= t) lo = mid;
       else hi = mid;
     }
-    const tSpan = Math.max(1e-6, ax[hi] - ax[lo]);
+    const span = Math.max(1e-6, ax[hi] - ax[lo]);
     const cSpan = ay[hi] - ay[lo];
-    const frac = (t - ax[lo]) / tSpan;
 
-    // 若跨越 Deletion Gap (cSpan > 1.5)，讓左峰在 [ay[lo], ay[lo]+0.5] 收尾，右峰從 [ay[hi]-0.5, ay[hi]] 升起
+    // Deletion Gap (缺失 >= 1 bp)：左側波峰下降沿收在 ay[lo] + 0.5，右側波峰上升沿起自 ay[hi] - 0.5
     if (cSpan > 1.5) {
-      if (frac <= 0.5) {
-        return ay[lo] + frac * 1.0; // ay[lo] .. ay[lo] + 0.5
+      const tMid = 0.5 * (ax[lo] + ax[hi]);
+      const halfSpan = Math.max(1e-6, 0.5 * span);
+      if (t <= tMid) {
+        return ay[lo] + ((t - ax[lo]) / halfSpan) * 0.5;
       } else {
-        return ay[hi] - (1 - frac) * 1.0; // ay[hi] - 0.5 .. ay[hi]
+        return ay[hi] - 0.5 + ((t - tMid) / halfSpan) * 0.5;
       }
     }
 
-    return ay[lo] + frac * cSpan;
+    return ay[lo] + ((t - ax[lo]) / span) * cSpan;
   };
 
   for (let t = 0; t < nt; t++) ct[t] = evalAt(t);

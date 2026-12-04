@@ -1,10 +1,16 @@
-import { generateVcfContent } from '../utils/localDbAndVcf';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
-import { AlignedRead, BASE_COL, VAR_COL, VariantType } from '../types/sanger';
-import { BaseLetterMode } from './ChromatogramCanvas';
+import { BASE_COL, VAR_COL, VariantType, isMapped } from '../types/sanger';
+import { getReadWarp, getTraceWindow } from '../utils/traceWarp';
+import {
+  BaseLetterMode,
+  drawBaseCallLabel,
+  resolveBaseCallPair,
+} from '../utils/baseCallDisplay';
 import { ExportConfig, ExportPopover, ToolbarPopover } from './ToolbarPopover';
+import { PdfVectorContext, SvgVectorContext } from '../utils/vectorCanvas';
+import { generateVcfContent } from '../utils/localDbAndVcf';
 
 const VAR_DARK: Record<VariantType, string> = {
   SNP: '#C99A00',
@@ -13,90 +19,14 @@ const VAR_DARK: Record<VariantType, string> = {
   MIX: '#E07000',
 };
 
-function traceIndexToCoord(rd: AlignedRead, t: number): number {
-  const n = rd.peakPos.length;
-  if (n === 0) return t;
-  if (t <= rd.peakPos[0]) {
-    const step = n > 1 ? Math.max(1, rd.peakPos[1] - rd.peakPos[0]) : 10;
-    return rd.coord[0] - (rd.peakPos[0] - t) / step;
-  }
-  if (t >= rd.peakPos[n - 1]) {
-    const step = n > 1 ? Math.max(1, rd.peakPos[n - 1] - rd.peakPos[n - 2]) : 10;
-    return rd.coord[n - 1] + (t - rd.peakPos[n - 1]) / step;
-  }
-  let lo = 0;
-  let hi = n - 1;
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1;
-    if (rd.peakPos[mid] <= t) lo = mid;
-    else hi = mid;
-  }
-  const span = Math.max(1e-6, rd.peakPos[hi] - rd.peakPos[lo]);
-  const frac = (t - rd.peakPos[lo]) / span;
-  const cSpan = rd.coord[hi] - rd.coord[lo];
-  if (cSpan > 1.5) {
-    return frac <= 0.5 ? rd.coord[lo] + frac : rd.coord[hi] - (1 - frac);
-  }
-  return rd.coord[lo] + frac * cSpan;
-}
-
-function coordToTraceRange(rd: AlignedRead, cLo: number, cHi: number): [number, number] {
-  const n = rd.peakPos.length;
-  const nt = rd.trace.A.length;
-  if (n === 0 || nt === 0) return [0, -1];
-  let idxLo = 0;
-  while (idxLo < n - 1 && rd.coord[idxLo] < cLo) idxLo++;
-  let idxHi = idxLo;
-  while (idxHi < n - 1 && rd.coord[idxHi] <= cHi) idxHi++;
-
-  const tStart = Math.max(0, Math.floor(rd.peakPos[Math.max(0, idxLo - 1)]));
-  const tEnd = Math.min(nt - 1, Math.ceil(rd.peakPos[Math.min(n - 1, idxHi + 1)]));
-  return [tStart, tEnd];
-}
-
-interface SitePanelBox {
-  startPos: number;
-  endPos: number;
+interface SiteSpanInfo {
+  site: any;
+  siteStart: number;
+  siteEnd: number;
   delLen: number;
-  lo: number;
-  hi: number;
+  nb: number;
   panelW: number;
-  varOffsetX: number;
-  varHighlightW: number;
-  centerPos: number;
-}
-
-function computeSitePanelBox(site: any, flank: number, baseSiteW: number): SitePanelBox {
-  let delLen = 1;
-  const vType = String(site?.type || '');
-  const altStr = String(site?.alt || '');
-  if (vType === 'DEL' || vType === 'MIX') {
-    const m = altStr.match(/del\s*(\d+)\s*bp/i);
-    if (m) {
-      delLen = Math.max(1, parseInt(m[1], 10));
-    } else if (vType === 'DEL' && typeof site?.ref === 'string' && site.ref.length > 1) {
-      delLen = site.ref.length;
-    }
-  }
-  const startPos = Number(site.pos);
-  const endPos = startPos + delLen - 1;
-  const lo = startPos - flank - 0.5;
-  const hi = endPos + flank + 0.5;
-  const totalBases = Math.max(0.5, hi - lo);
-  const refBases = Math.max(0.5, 1 + 2 * flank);
-  const panelW = Math.round(baseSiteW * (totalBases / refBases));
-  const unitW = panelW / totalBases;
-  return {
-    startPos,
-    endPos,
-    delLen,
-    lo,
-    hi,
-    panelW,
-    varOffsetX: flank * unitW,
-    varHighlightW: delLen * unitW,
-    centerPos: (startPos + endPos) / 2,
-  };
+  x0: number;
 }
 
 export const SitePanelsView: React.FC = () => {
@@ -104,16 +34,16 @@ export const SitePanelsView: React.FC = () => {
   const alignment = useAnalysisStore((s) => s.alignment);
   const samples = useAnalysisStore((s) => s.samples);
   const variantResult = useAnalysisStore((s) => s.variantResult);
-  const settings = useAnalysisStore((s) => s.settings);
+  const analysisSettings = useAnalysisStore((s) => s.settings);
 
   const setViewport = useDisplayStore((s) => s.setViewport);
   const setActiveTab = useDisplayStore((s) => s.setActiveTab);
 
-  const [baseLetterMode, setBaseLetterMode] = useState<BaseLetterMode>('major');
+  const [letterMode, setLetterMode] = useState<BaseLetterMode>('mirror');
   const [scaleMode, setScaleMode] = useState<'cell' | 'site' | 'sample'>('cell');
   const [flank, setFlank] = useState(1);
   const [rowPx, setRowPx] = useState(48);
-  const [siteW, setSiteW] = useState(55);
+  const [unitW, setUnitW] = useState(22);
   const [maxSites, setMaxSites] = useState(12);
 
   const [labelPt, setLabelPt] = useState(10);
@@ -124,14 +54,21 @@ export const SitePanelsView: React.FC = () => {
   const [draftMin, setDraftMin] = useState('');
   const [draftMax, setDraftMax] = useState('');
   const [draftList, setDraftList] = useState('');
-  const [filterCfg, setFilterCfg] = useState<{ min: number | null; max: number | null; list: number[] }>({
+  const [filterCfg, setFilterCfg] = useState<{
+    min: number | null;
+    max: number | null;
+    list: number[];
+  }>({
     min: null,
     max: null,
     list: [],
   });
   const [previewCfg, setPreviewCfg] = useState<ExportConfig | null>(null);
 
-  const active = samples.filter((s) => s.use && alignment?.reads[s.id]?.ok);
+  const active = useMemo(
+    () => samples.filter((s) => s.use && alignment?.reads[s.id]?.ok),
+    [samples, alignment]
+  );
 
   const sites = useMemo(() => {
     let list = variantResult?.sites || [];
@@ -145,103 +82,118 @@ export const SitePanelsView: React.FC = () => {
     return list.slice(0, maxSites);
   }, [variantResult, filterCfg, maxSites]);
 
-  const effRowH = previewCfg && !previewCfg.sameSize ? (previewCfg.heightCm / 2.54) * 96 : rowPx;
+  const effRowH =
+    previewCfg && !previewCfg.sameSize ? (previewCfg.heightCm / 2.54) * 96 : rowPx;
 
-  const resolveHeteroMinorBase = (
-    sample: (typeof active)[number],
-    rd: AlignedRead,
-    bIdx: number,
-    coordPos: number,
-    majorBase: string
-  ): string | null => {
-    if (!variantResult) return null;
-    const idx = Math.round(coordPos) - variantResult.cmin;
-    if (idx < 0 || idx >= variantResult.L) return null;
+  const siteLayout = useMemo(() => {
+    const labelPx = Math.round(labelPt * 1.33);
+    const labelW = Math.max(
+      125,
+      ...active.map((s) => s.name.length * (labelPx * 0.65) + 24)
+    );
+    const panelGap = 14;
+    const events = variantResult?.events || [];
 
-    const ploidy = Math.max(1, sample.ploidy || 2);
-    if (ploidy === 1) return null;
-
-    const rawCut = settings?.mafCut ?? 0.2;
-    const cutPct = (settings?.mafMode ?? 'auto') === 'auto'
-      ? Math.max(10, 50 / ploidy)
-      : rawCut <= 1
-      ? rawCut * 100
-      : rawCut;
-
-    const ratioPct = variantResult.ratioMatrix?.[sample.id]?.[idx];
-    const minorFromCall = variantResult.minorMatrix?.[sample.id]?.[idx];
-
-    if (
-      typeof ratioPct === 'number' &&
-      Number.isFinite(ratioPct) &&
-      ratioPct >= cutPct &&
-      ratioPct <= 100 - cutPct &&
-      minorFromCall &&
-      minorFromCall !== 'N' &&
-      minorFromCall !== '-' &&
-      minorFromCall !== majorBase
-    ) {
-      return minorFromCall;
-    }
-
-    const sigA = rd.sig?.A?.[bIdx] ?? 0;
-    const sigC = rd.sig?.C?.[bIdx] ?? 0;
-    const sigG = rd.sig?.G?.[bIdx] ?? 0;
-    const sigT = rd.sig?.T?.[bIdx] ?? 0;
-    const entries: [string, number][] = [
-      ['A', sigA],
-      ['C', sigC],
-      ['G', sigG],
-      ['T', sigT],
-    ];
-    entries.sort((a, b) => b[1] - a[1]);
-    const top1 = entries[0];
-    const top2 = entries[1];
-    if (top1[1] > 0 && top2[1] > 0) {
-      const secPct = (top2[1] / (top1[1] + top2[1])) * 100;
-      if (secPct >= cutPct && secPct <= 100 - cutPct) {
-        const other = top1[0] === majorBase ? top2[0] : top1[0];
-        if (other && other !== majorBase) return other;
+    const readDelSpans: Array<{ start: number; end: number }> = [];
+    if (alignment) {
+      for (const s of active) {
+        const rd = alignment.reads[s.id];
+        if (!rd || !rd.ok) continue;
+        let prevC = Number.NaN;
+        for (let i = 0; i < rd.coord.length; i++) {
+          const c = rd.coord[i];
+          if (!isMapped(c)) continue;
+          if (Number.isFinite(prevC) && c - prevC > 1.5) {
+            readDelSpans.push({ start: prevC + 1, end: c - 1 });
+          }
+          prevC = c;
+        }
       }
     }
 
-    return null;
-  };
+    let curX = labelW;
+    const items: SiteSpanInfo[] = sites.map((site) => {
+      const vType: VariantType = site.type || 'SNP';
+      const siteStart = Number(site.pos);
+      let siteEnd = Number((site as any).end ?? (site as any).hi ?? siteStart);
 
-  const renderToCanvas = (canvas: HTMLCanvasElement, scaleFactor: number, customRowH?: number) => {
-    if (!alignment || !variantResult || sites.length === 0) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+      if (vType === 'DEL') {
+        const refStr = String(site.ref || '');
+        const altStr = String(site.alt || '');
+        if (refStr.length > 1) {
+          const inferredLen =
+            altStr === '-' || altStr === ''
+              ? refStr.length
+              : Math.max(1, refStr.length - altStr.length);
+          siteEnd = Math.max(siteEnd, siteStart + inferredLen - 1);
+        }
+        for (const span of readDelSpans) {
+          if (Math.abs(span.start - siteStart) <= 1) {
+            siteEnd = Math.max(siteEnd, span.end);
+          }
+        }
+        for (const ev of events) {
+          if (ev.k > 0) {
+            const evLo = Number((ev as any).lo ?? (ev as any).bp ?? 0);
+            if (Math.abs(evLo - siteStart) <= 1) {
+              siteEnd = Math.max(siteEnd, siteStart + ev.k - 1);
+            }
+          }
+        }
+      }
 
-    const labelPx = Math.round(labelPt * 1.33);
-    const basePx = Math.round(basePt * 1.33);
-    const labelW = Math.max(120, ...active.map((s) => s.name.length * (labelPx * 0.65) + 24));
-    const panelGap = 12;
-    let accumX = labelW;
-    const panelBoxes = sites.map((site) => {
-      const box = computeSitePanelBox(site, flank, siteW);
-      const item = { ...box, x0: accumX };
-      accumX += box.panelW + panelGap;
-      return item;
+      const delLen = Math.max(1, siteEnd - siteStart + 1);
+      const nb = delLen + 2 * flank;
+      const panelW = Math.max(58, nb * unitW);
+      const info: SiteSpanInfo = {
+        site,
+        siteStart,
+        siteEnd,
+        delLen,
+        nb,
+        panelW,
+        x0: curX,
+      };
+      curX += panelW + panelGap;
+      return info;
     });
-    const totalPanelsW = sites.length > 0 ? accumX - labelW - panelGap : 0;
+
+    const totalWidth = Math.max(320, curX - panelGap + 16);
     const topLegendH = 26;
     const headerBoxH = 42;
     const topH = topLegendH + headerBoxH + 4;
+    const totalHeight = topH + active.length * effRowH + 10;
+
+    return {
+      labelW,
+      unitW,
+      panelGap,
+      items,
+      totalWidth,
+      totalHeight,
+      topLegendH,
+      headerBoxH,
+      topH,
+    };
+  }, [active, sites, flank, unitW, labelPt, effRowH, alignment, variantResult]);
+
+  const drawScene = (ctx: any, customRowH?: number) => {
+    if (!alignment || !variantResult || siteLayout.items.length === 0) return;
+
+    const labelPx = Math.round(labelPt * 1.33);
+    const basePx = Math.round(basePt * 1.33);
     const rowH = customRowH || effRowH;
-
-    const width = labelW + totalPanelsW + 16;
+    const {
+      labelW,
+      items,
+      totalWidth: width,
+      topLegendH,
+      headerBoxH,
+      topH,
+    } = siteLayout;
     const height = topH + active.length * rowH + 10;
+    const gapPx = gapLines * basePx * 0.6;
 
-    canvas.width = Math.round(width * scaleFactor);
-    canvas.height = Math.round(height * scaleFactor);
-    if (canvas === canvasRef.current) {
-      canvas.style.width = `${width}px`;
-      canvas.style.height = `${height}px`;
-    }
-
-    ctx.save();
-    ctx.scale(scaleFactor, scaleFactor);
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, width, height);
 
@@ -274,41 +226,56 @@ export const SitePanelsView: React.FC = () => {
       ctx.fillText(sample.name, labelW - 12, yMid);
     });
 
-    const cellData = sites.map((site, sIdx) => {
-      const { lo, hi } = panelBoxes[sIdx];
+    const cellData: Array<
+      Array<{
+        rd: any;
+        warp: ReturnType<typeof getReadWarp>;
+        pts: { t: number; c: number }[];
+        localMax: number;
+      } | null>
+    > = items.map((info) => {
+      const lo = info.siteStart - flank - 0.5;
+      const hi = info.siteEnd + flank + 0.5;
       return active.map((sample) => {
         const rd = alignment.reads[sample.id];
         if (!rd || !rd.ok) return null;
-        const [tStart, tEnd] = coordToTraceRange(rd, lo, hi);
+        const warp = getReadWarp(rd);
+        const [tStart, tEnd] = getTraceWindow(warp.ct, lo, hi);
         const pts: { t: number; c: number }[] = [];
         let localMax = 1;
         for (let t = tStart; t <= tEnd; t++) {
-          const c = traceIndexToCoord(rd, t);
+          const c = warp.ct[t];
           if (c >= lo && c <= hi) {
             pts.push({ t, c });
-            const m = Math.max(rd.trace.A[t], rd.trace.C[t], rd.trace.G[t], rd.trace.T[t]);
+            const m = Math.max(
+              rd.trace.A[t],
+              rd.trace.C[t],
+              rd.trace.G[t],
+              rd.trace.T[t]
+            );
             if (m > localMax) localMax = m;
           }
         }
-        return { rd, pts, localMax };
+        return { rd, warp, pts, localMax };
       });
     });
 
-    const siteMax = sites.map((_, sIdx) =>
+    const siteMaxes = items.map((_, sIdx) =>
       Math.max(1, ...cellData[sIdx].map((c) => (c ? c.localMax : 0)))
     );
-    const sampleMax = active.map((_, rIdx) =>
-      Math.max(1, ...sites.map((_, sIdx) => cellData[sIdx][rIdx]?.localMax || 0))
+    const sampleMaxes = active.map((_, rIdx) =>
+      Math.max(1, ...cellData.map((col) => (col[rIdx] ? col[rIdx]!.localMax : 0)))
     );
 
-    const gapPx = gapLines * basePx * 0.6;
-
-    sites.forEach((site, sIdx) => {
-      const box = panelBoxes[sIdx];
-      const { x0, panelW, lo, hi, startPos, endPos, varOffsetX, varHighlightW } = box;
-      const unitW = panelW / Math.max(0.5, hi - lo);
+    items.forEach((info, sIdx) => {
+      const { site, siteStart, siteEnd, delLen, panelW, x0 } = info;
       const vType: VariantType = site.type || 'SNP';
       const headerBg = VAR_COL[vType];
+      const lo = siteStart - flank - 0.5;
+      const hi = siteEnd + flank + 0.5;
+      const spanCoord = Math.max(1e-6, hi - lo);
+      const coordToX = (c: number) => x0 + ((c - lo) / spanCoord) * panelW;
+      const cellW = panelW / Math.max(1, info.nb);
 
       ctx.fillStyle = headerBg;
       ctx.fillRect(x0, topLegendH, panelW, headerBoxH);
@@ -317,17 +284,25 @@ export const SitePanelsView: React.FC = () => {
       ctx.font = `bold ${labelPx}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      const posLabel = startPos === endPos ? String(startPos) : `${startPos}-${endPos}`;
+      const posLabel =
+        delLen > 1 ? `${siteStart}-${siteEnd}` : String(siteStart);
       ctx.fillText(posLabel, x0 + panelW / 2, topLegendH + 15);
 
-      ctx.fillStyle = '#555555';
+      ctx.fillStyle = '#475569';
       ctx.font = `${Math.max(9, labelPx - 2)}px sans-serif`;
-      ctx.fillText(`${site.ref}>${site.alt}`, x0 + panelW / 2, topLegendH + 31);
+      const subLabel =
+        vType === 'DEL' && delLen > 1
+          ? `DEL ${delLen}bp`
+          : `${site.ref}>${site.alt}`;
+      ctx.fillText(subLabel, x0 + panelW / 2, topLegendH + 31);
 
+      const hlX1 = coordToX(siteStart - 0.5);
+      const hlX2 = coordToX(siteEnd + 0.5);
       ctx.fillStyle = headerBg + '55';
-      ctx.fillRect(x0 + varOffsetX, topH, varHighlightW, active.length * rowH);
+      ctx.fillRect(hlX1, topH, hlX2 - hlX1, active.length * rowH);
 
-      active.forEach((sample, rIdx) => {
+      active.forEach((sampleObj, rIdx) => {
+        const cell = cellData[sIdx][rIdx];
         const yTop = topH + rIdx * rowH;
         const yBot = yTop + rowH - gapPx;
 
@@ -340,56 +315,52 @@ export const SitePanelsView: React.FC = () => {
           ctx.stroke();
         }
 
-        const cell = cellData[sIdx][rIdx];
         if (!cell) return;
-        const { rd, pts, localMax } = cell;
+        const { rd, warp, pts, localMax } = cell;
         const denom =
           scaleMode === 'site'
-            ? siteMax[sIdx]
+            ? siteMaxes[sIdx]
             : scaleMode === 'sample'
-            ? sampleMax[rIdx]
+            ? sampleMaxes[rIdx]
             : localMax;
 
-        const letterSpace = baseLetterMode === 'off' ? 2 : basePx + 3;
-        const traceH = Math.max(8, rowH - gapPx - letterSpace);
+        const delCoordRanges: [number, number][] = [];
+        let prevMapped = Number.NaN;
+        for (let bIdx = 0; bIdx < rd.coord.length; bIdx++) {
+          const c = rd.coord[bIdx];
+          if (!isMapped(c)) continue;
+          if (Number.isFinite(prevMapped) && c - prevMapped > 1.5) {
+            const gLo = prevMapped + 0.5;
+            const gHi = c - 0.5;
+            if (gHi > gLo && gHi >= lo && gLo <= hi) {
+              delCoordRanges.push([gLo, gHi]);
+            }
+          }
+          prevMapped = c;
+        }
 
-      // Deletion Gap 區間偵測與基線虛線繪製
-      const delGapRanges: [number, number][] = [];
-      let prevC = Number.NaN;
-      for (let bIdx = 0; bIdx < rd.coord.length; bIdx++) {
-        const c = rd.coord[bIdx];
-        if (c === null || c === undefined || !Number.isFinite(c) || c <= 0) continue;
-        if (Number.isFinite(prevC) && c - prevC > 1.5) {
-          const gLo = prevC + 0.48;
-          const gHi = c - 0.48;
-          if (gHi > gLo && gHi >= lo && gLo <= hi) {
-            delGapRanges.push([gLo, gHi]);
+        const inDelGap = (cVal: number) =>
+          delCoordRanges.some(([gLo, gHi]) => cVal > gLo && cVal < gHi);
+
+        if (delCoordRanges.length > 0) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.strokeStyle = '#94A3B8';
+          ctx.lineWidth = 1.2;
+          for (const [gLo, gHi] of delCoordRanges) {
+            const sx = Math.max(x0, coordToX(gLo));
+            const ex = Math.min(x0 + panelW, coordToX(gHi));
+            for (let dx = sx; dx < ex; dx += 6) {
+              ctx.moveTo(dx, yBot - 1);
+              ctx.lineTo(Math.min(dx + 3.5, ex), yBot - 1);
+            }
           }
+          ctx.stroke();
+          ctx.restore();
         }
-        prevC = c;
-      }
-      if (delGapRanges.length > 0) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.strokeStyle = '#94A3B8';
-        ctx.lineWidth = 1.2;
-        for (const [gLo, gHi] of delGapRanges) {
-          const sx = Math.max(x0, x0 + ((gLo - lo) / (hi - lo)) * panelW);
-          const ex = Math.min(x0 + panelW, x0 + ((gHi - lo) / (hi - lo)) * panelW);
-          for (let dx = sx; dx < ex; dx += 7) {
-            ctx.moveTo(dx, yBot - 1);
-            ctx.lineTo(Math.min(dx + 4, ex), yBot - 1);
-          }
-        }
-        ctx.stroke();
-        ctx.restore();
-      }
-        const inDelGap = (cVal: number): [number, number] | null => {
-          for (let r = 0; r < delGapRanges.length; r++) {
-            if (cVal > delGapRanges[r][0] && cVal < delGapRanges[r][1]) return delGapRanges[r];
-          }
-          return null;
-        };
+
+        const letterSpace = letterMode !== 'off' ? basePx + 4 : 2;
+        const traceH = Math.max(8, rowH - gapPx - letterSpace);
 
         const channels: ('A' | 'C' | 'G' | 'T')[] = ['A', 'C', 'G', 'T'];
         channels.forEach((ch) => {
@@ -397,23 +368,26 @@ export const SitePanelsView: React.FC = () => {
           ctx.strokeStyle = BASE_COL[ch];
           ctx.lineWidth = lwd;
           let started = false;
-          let prevPtC = Number.NaN;
+          let lastPx = 0;
+          let lastC = Number.NaN;
           for (const pt of pts) {
-            const gap = inDelGap(pt.c);
-            if (gap) {
+            if (inDelGap(pt.c)) {
               if (started) {
-                ctx.lineTo(x0 + ((gap[0] - lo) / (hi - lo)) * panelW, yBot);
+                const gapLeft = delCoordRanges.find(([gLo]) => lastC <= gLo && pt.c > gLo);
+                ctx.lineTo(gapLeft ? coordToX(gapLeft[0]) : lastPx + 1.5, yBot);
                 started = false;
               }
-              prevPtC = pt.c;
+              lastC = pt.c;
               continue;
             }
-            const px = x0 + ((pt.c - lo) / (hi - lo)) * panelW;
+            const px = coordToX(pt.c);
             const py = yBot - (rd.trace[ch][pt.t] / denom) * traceH;
             if (!started) {
-              const leftGap = delGapRanges.find(([, gHi]) => Number.isFinite(prevPtC) && prevPtC < gHi && pt.c >= gHi);
-              if (leftGap) {
-                ctx.moveTo(x0 + ((leftGap[1] - lo) / (hi - lo)) * panelW, yBot);
+              const gapRight = delCoordRanges.find(
+                ([, gHi]) => Number.isFinite(lastC) && lastC < gHi && pt.c >= gHi
+              );
+              if (gapRight) {
+                ctx.moveTo(coordToX(gapRight[1]), yBot);
                 ctx.lineTo(px, py);
               } else {
                 ctx.moveTo(px, py);
@@ -422,80 +396,74 @@ export const SitePanelsView: React.FC = () => {
             } else {
               ctx.lineTo(px, py);
             }
-            prevPtC = pt.c;
+            lastPx = px;
+            lastC = pt.c;
           }
           ctx.stroke();
         });
 
-        if (baseLetterMode !== 'off') {
-          for (let bIdx = 0; bIdx < rd.coord.length; bIdx++) {
-            const c = rd.coord[bIdx];
-            if (c >= startPos - flank && c <= endPos + flank) {
-              const majorBase = rd.p1[bIdx];
-              const bx = x0 + ((c - lo) / (hi - lo)) * panelW;
-              const minorBase =
-                baseLetterMode === 'major_minor'
-                  ? resolveHeteroMinorBase(sample, rd, bIdx, c, majorBase)
-                  : null;
-
-              if (minorBase) {
-                const pairFontPx = Math.max(8, Math.min(basePx, Math.floor(unitW * 0.56)));
-                ctx.font = `bold ${pairFontPx}px sans-serif`;
-                ctx.textBaseline = 'top';
-                const w1 = ctx.measureText(majorBase).width;
-                const wSlash = ctx.measureText('/').width;
-                const w2 = ctx.measureText(minorBase).width;
-                const totalW = w1 + wSlash + w2;
-                let curX = bx - totalW / 2;
-
-                ctx.textAlign = 'left';
-                ctx.fillStyle = BASE_COL[majorBase] || '#333333';
-                ctx.fillText(majorBase, curX, yTop + 2);
-                curX += w1;
-
-                ctx.fillStyle = '#64748B';
-                ctx.fillText('/', curX, yTop + 2);
-                curX += wSlash;
-
-                ctx.fillStyle = BASE_COL[minorBase] || '#333333';
-                ctx.fillText(minorBase, curX, yTop + 2);
-              } else {
-                ctx.fillStyle = BASE_COL[majorBase] || '#333333';
-                ctx.font = `bold ${basePx}px sans-serif`;
-                ctx.textAlign = 'center';
-                ctx.textBaseline = 'top';
-                ctx.fillText(majorBase, bx, yTop + 2);
-              }
+        if (letterMode !== 'off') {
+          for (let bIdx = 0; bIdx < warp.x.length; bIdx++) {
+            const c = warp.x[bIdx];
+            if (c >= lo && c <= hi) {
+              const { majorBase, minorBase, isIns } = resolveBaseCallPair(
+                rd,
+                bIdx,
+                sampleObj.ploidy || 2,
+                analysisSettings,
+                letterMode
+              );
+              drawBaseCallLabel(
+                ctx,
+                majorBase,
+                minorBase,
+                coordToX(c),
+                yTop,
+                basePx,
+                cellW,
+                isIns
+              );
             }
           }
         }
       });
     });
-
-    ctx.restore();
   };
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    renderToCanvas(canvas, window.devicePixelRatio || 2);
+    if (!canvas || !alignment || !variantResult || siteLayout.items.length === 0) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 2;
+    const { totalWidth: width, totalHeight: height } = siteLayout;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.scale(dpr, dpr);
+    drawScene(ctx);
+    ctx.restore();
   }, [
     alignment,
     variantResult,
+    analysisSettings,
     active,
-    sites,
+    siteLayout,
     flank,
     rowPx,
-    siteW,
+    unitW,
     scaleMode,
-    baseLetterMode,
+    letterMode,
     labelPt,
     basePt,
     lwd,
     gapLines,
     previewCfg,
-    settings?.mafCut,
-    (settings?.mafMode ?? 'auto') === 'auto',
   ]);
 
   if (!alignment || !variantResult) return null;
@@ -505,63 +473,70 @@ export const SitePanelsView: React.FC = () => {
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
-    const labelPx = Math.round(labelPt * 1.33);
-    const labelW = Math.max(120, ...active.map((s) => s.name.length * (labelPx * 0.65) + 24));
-    const panelGap = 12;
-    let curX = labelW;
-    for (let i = 0; i < sites.length; i++) {
-      const box = computeSitePanelBox(sites[i], flank, siteW);
-      if (clickX >= curX && clickX <= curX + box.panelW) {
-        setViewport(Math.round(box.centerPos));
-        setActiveTab('chromatogram');
-        break;
-      }
-      curX += box.panelW + panelGap;
+    const hit = siteLayout.items.find(
+      (item) => clickX >= item.x0 && clickX <= item.x0 + item.panelW
+    );
+    if (hit) {
+      const midPos = Math.round((hit.siteStart + hit.siteEnd) / 2);
+      const targetSpan = Math.max(30, hit.delLen + 2 * flank + 12);
+      setViewport(midPos, targetSpan);
+      setActiveTab('chromatogram');
     }
   };
 
   const handleDownload = (cfg: ExportConfig) => {
-    const offscreen = document.createElement('canvas');
     const customRowH = cfg.sameSize ? undefined : (cfg.heightCm / 2.54) * 96;
-    const scaleFactor = cfg.format === 'png' ? cfg.dpi / 96 : 2;
-    renderToCanvas(offscreen, scaleFactor, customRowH);
-
+    const w = siteLayout.totalWidth;
+    const h = siteLayout.topH + active.length * (customRowH || effRowH) + 10;
     const link = document.createElement('a');
+
     if (cfg.format === 'png') {
+      const offscreen = document.createElement('canvas');
+      const scaleFactor = cfg.dpi / 96;
+      offscreen.width = Math.round(w * scaleFactor);
+      offscreen.height = Math.round(h * scaleFactor);
+      const ctx = offscreen.getContext('2d');
+      if (!ctx) return;
+      ctx.scale(scaleFactor, scaleFactor);
+      drawScene(ctx, customRowH);
       link.download = 'SangerBrowser_sites.png';
       link.href = offscreen.toDataURL('image/png');
-    } else {
-      const w = offscreen.width / scaleFactor;
-      const h = offscreen.height / scaleFactor;
-      const dataUrl = offscreen.toDataURL('image/png');
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><image href="${dataUrl}" width="${w}" height="${h}"/></svg>`;
+      link.click();
+    } else if (cfg.format === 'svg') {
+      const svgCtx = new SvgVectorContext(w, h);
+      drawScene(svgCtx as any, customRowH);
+      const blob = new Blob([svgCtx.toSvgString()], {
+        type: 'image/svg+xml;charset=utf-8',
+      });
       link.download = 'SangerBrowser_sites.svg';
-      link.href = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+      link.href = URL.createObjectURL(blob);
+      link.click();
+    } else {
+      const pdfCtx = new PdfVectorContext(w, h);
+      drawScene(pdfCtx as any, customRowH);
+      const blob = new Blob([pdfCtx.toPdfBytes() as any], {
+        type: 'application/pdf',
+      });
+      link.download = 'SangerBrowser_sites.pdf';
+      link.href = URL.createObjectURL(blob);
+      link.click();
     }
-    link.click();
   };
 
   const handleExportVcf = () => {
-    const st = useAnalysisStore.getState();
-    const aln = st.alignment;
-    const vRes = st.variantResult;
-    if (!aln || !vRes) return;
     const vcfText = generateVcfContent({
-      variantResult: vRes,
-      samples: st.samples,
-      reads: aln.reads,
-      chromName: aln.chrom || (aln.hasRef ? 'Reference' : 'Consensus'),
-      hasRef: Boolean(aln.hasRef),
-      refLength: aln.refSeq?.length,
+      variantResult,
+      samples,
+      reads: alignment.reads,
+      chromName: alignment.chrom || (alignment.hasRef ? 'Reference' : 'Consensus'),
+      hasRef: alignment.hasRef,
+      refLength: alignment.refSeq?.length,
     });
-    const blob = new Blob([vcfText], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const prefix = (aln.chrom || 'SangerBrowser').replace(/[^a-zA-Z0-9._-]+/g, '_');
-    a.href = url;
-    a.download = `${prefix}_variants.vcf`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    const blob = new Blob([vcfText], { type: 'text/vcf;charset=utf-8' });
+    const link = document.createElement('a');
+    link.download = 'SangerBrowser_variants.vcf';
+    link.href = URL.createObjectURL(blob);
+    link.click();
   };
 
   return (
@@ -581,34 +556,18 @@ export const SitePanelsView: React.FC = () => {
           fontSize: 12,
         }}
       >
-        <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-          <span style={{ fontWeight: 600, color: '#334155' }}>Base letters:</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ color: '#475569' }}>Base letters</span>
           <select
-            value={baseLetterMode}
-            onChange={(e) => setBaseLetterMode(e.target.value as BaseLetterMode)}
-            style={{
-              padding: '3px 7px',
-              borderRadius: 4,
-              border: '1px solid #CBD5E1',
-              background: '#FFFFFF',
-              fontSize: 12,
-            }}
+            value={letterMode}
+            onChange={(e) => setLetterMode(e.target.value as BaseLetterMode)}
+            style={{ padding: '4px 6px' }}
           >
-            <option value="off">Hidden</option>
             <option value="major">Major allele</option>
-            <option value="major_minor">Major / Minor (Hetero)</option>
+            <option value="mirror">Hetero REF/ALT</option>
+            <option value="off">Off</option>
           </select>
-        </label>
-
-        <select
-          value={scaleMode}
-          onChange={(e) => setScaleMode(e.target.value as any)}
-          style={{ padding: '4px 6px' }}
-        >
-          <option value="cell">Scale: each panel</option>
-          <option value="site">Scale: each site (all samples)</option>
-          <option value="sample">Scale: each sample (all sites)</option>
-        </select>
+        </div>
 
         <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           <span>Flank (± bp)</span>
@@ -620,32 +579,6 @@ export const SitePanelsView: React.FC = () => {
             value={flank}
             onChange={(e) => setFlank(Math.max(0, Number(e.target.value) || 0))}
             style={{ width: 52 }}
-          />
-        </label>
-
-        <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <span>Row height (px)</span>
-          <input
-            type="number"
-            min={20}
-            max={400}
-            step={5}
-            value={rowPx}
-            onChange={(e) => setRowPx(Math.max(20, Number(e.target.value) || 48))}
-            style={{ width: 58 }}
-          />
-        </label>
-
-        <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <span>Width per site (px)</span>
-          <input
-            type="number"
-            min={25}
-            max={800}
-            step={5}
-            value={siteW}
-            onChange={(e) => setSiteW(Math.max(25, Number(e.target.value) || 55))}
-            style={{ width: 58 }}
           />
         </label>
 
@@ -662,6 +595,39 @@ export const SitePanelsView: React.FC = () => {
         </label>
 
         <ToolbarPopover buttonLabel={<span>⚙ Panel settings</span>} title="Panel settings" width={240}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <span>Row height (px)</span>
+            <input
+              type="number"
+              min={20}
+              max={400}
+              step={2}
+              value={rowPx}
+              onChange={(e) => setRowPx(Math.max(20, Number(e.target.value) || 48))}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <span>Base width (px/bp)</span>
+            <input
+              type="number"
+              min={10}
+              max={100}
+              step={1}
+              value={unitW}
+              onChange={(e) => setUnitW(Math.max(10, Number(e.target.value) || 22))}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <span>Scaling</span>
+            <select
+              value={scaleMode}
+              onChange={(e) => setScaleMode(e.target.value as any)}
+            >
+              <option value="cell">Each panel</option>
+              <option value="site">Each site (all samples)</option>
+              <option value="sample">Each sample (all sites)</option>
+            </select>
+          </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             <span>Name size (pt)</span>
             <input
@@ -777,12 +743,8 @@ export const SitePanelsView: React.FC = () => {
           onResetPreview={() => setPreviewCfg(null)}
           onDownload={handleDownload}
         />
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={handleExportVcf}
-          title="Export detected variants in standard VCF v4.2 format"
-        >
+
+        <button type="button" className="btn-secondary" onClick={handleExportVcf}>
           Export VCF
         </button>
       </div>
