@@ -6,6 +6,7 @@ import {
   triggerTextDownload,
   VectorDrawContext,
 } from '../utils/vectorCanvas';
+import { showToast } from '../utils/toast';
 
 interface PopoverProps {
   buttonLabel: React.ReactNode;
@@ -176,38 +177,52 @@ export function exportFigureWithRenderer(
   computeDimensions: () => { width: number; height: number },
   renderWithCtx: (ctx: VectorDrawContext, scaleFactor: number) => void
 ) {
-  const { width, height } = computeDimensions();
+  try {
+    const { width, height } = computeDimensions();
 
-  if (cfg.format === 'png') {
-    const scaleFactor = cfg.dpi / 96;
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(width * scaleFactor);
-    canvas.height = Math.round(height * scaleFactor);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    renderWithCtx(ctx as unknown as VectorDrawContext, scaleFactor);
+    if (cfg.format === 'png') {
+      const scaleFactor = cfg.dpi / 96;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(width * scaleFactor);
+      canvas.height = Math.round(height * scaleFactor);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        showToast('Figure export failed: unable to initialize 2D canvas.', 'error', 6000);
+        return;
+      }
+      renderWithCtx(ctx as unknown as VectorDrawContext, scaleFactor);
 
-    const link = document.createElement('a');
-    link.download = `${baseFilename}.png`;
-    link.href = canvas.toDataURL('image/png');
-    link.click();
-    return;
+      const link = document.createElement('a');
+      link.download = `${baseFilename}.png`;
+      link.href = canvas.toDataURL('image/png');
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } else {
+        link.click();
+      }
+      return;
+    }
+
+    if (cfg.format === 'svg') {
+      const svgCtx = new SvgVectorContext(width, height);
+      renderWithCtx(svgCtx, 1);
+      triggerTextDownload(
+        svgCtx.toSvgString(),
+        'image/svg+xml;charset=utf-8',
+        `${baseFilename}.svg`
+      );
+      return;
+    }
+
+    const pdfCtx = new PdfVectorContext(width, height);
+    renderWithCtx(pdfCtx, 1);
+    triggerBinaryDownload(pdfCtx.toPdfBytes(), 'application/pdf', `${baseFilename}.pdf`);
+  } catch (err: any) {
+    console.error('[exportFigureWithRenderer]', err);
+    showToast(`Figure export failed: ${err?.message || err}`, 'error', 6000);
   }
-
-  if (cfg.format === 'svg') {
-    const svgCtx = new SvgVectorContext(width, height);
-    renderWithCtx(svgCtx, 1);
-    triggerTextDownload(
-      svgCtx.toSvgString(),
-      'image/svg+xml;charset=utf-8',
-      `${baseFilename}.svg`
-    );
-    return;
-  }
-
-  const pdfCtx = new PdfVectorContext(width, height);
-  renderWithCtx(pdfCtx, 1);
-  triggerBinaryDownload(pdfCtx.toPdfBytes(), 'application/pdf', `${baseFilename}.pdf`);
 }
 
 interface ExportPopoverProps {

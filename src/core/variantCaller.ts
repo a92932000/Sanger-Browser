@@ -12,7 +12,12 @@ import {
   VariantType,
 } from '../types/sanger';
 import { medianOfArray } from './abifParser';
-import { compVec } from './aligner';
+import {
+  compVec,
+  IndelHaplotype,
+  leftAlignDeletion,
+  leftAlignInsertion,
+} from './aligner';
 
 /**
  * Port of R's estimate_ploidy():
@@ -1416,6 +1421,13 @@ export function callVariants(
   sm = summarizeCols();
 
   // Stage 5: Compute Allele Ratio (%) = ALT / (REF + ALT) * 100
+  // Cutoff per sample: half of smallest expected allele ratio 1/ploidy (min 10%), or custom %
+  const cutPerSample = activeSamples.map((s) =>
+    settings.mafMode === 'auto'
+      ? Math.max(10, 50 / Math.max(1, s.ploidy || 2))
+      : settings.mafCut * 100
+  );
+
   const explicitCtl = activeSamples.map((s) => s.ctl);
   const hasCtl = explicitCtl.some(Boolean);
   const ctlMask = hasCtl ? explicitCtl : activeSamples.map(() => true);
@@ -1424,52 +1436,119 @@ export function callVariants(
   const MN: string[][] = Array.from({ length: nr }, () => new Array<string>(L).fill(''));
   const altPerCol = new Array<'A' | 'C' | 'G' | 'T'>(L).fill('A');
 
+  const getColCh = (r: number, j: number, b: 'A' | 'C' | 'G' | 'T') =>
+    b === 'A' ? sigA[r][j] : b === 'C' ? sigC[r][j] : b === 'G' ? sigG[r][j] : sigT[r][j];
+
   for (let j = 0; j < L; j++) {
     const maj = sm.major[j];
     const refB: 'A' | 'C' | 'G' | 'T' =
       maj === 'A' || maj === 'C' || maj === 'G' || maj === 'T' ? maj : 'A';
 
-    // Sum signals across control samples to identify strongest non-REF channel (ALT)
+    // 1. Prioritize non-REF channels backed by actual above-cutoff or primary-call evidence in ANY
+    //    active sample (so de novo mutations in non-CTRL samples are not masked by CTRL noise),
+    //    while preventing sub-threshold background crosstalk across many WT samples from outvoting CTRL.
+    const evidCount = { A: 0, C: 0, G: 0, T: 0 };
+    const evidFracSum = { A: 0, C: 0, G: 0, T: 0 };
+    const ctlEvidCount = { A: 0, C: 0, G: 0, T: 0 };
     const ctlSums = { A: 0, C: 0, G: 0, T: 0 };
+    const allSums = { A: 0, C: 0, G: 0, T: 0 };
+
     for (let r = 0; r < nr; r++) {
+      const callB = B[r][j];
+      if (callB === '' || callB === '-') continue;
+
+      const sA = sigA[r][j];
+      const sC = sigC[r][j];
+      const sG = sigG[r][j];
+      const sT = sigT[r][j];
+      allSums.A += sA;
+      allSums.C += sC;
+      allSums.G += sG;
+      allSums.T += sT;
       if (ctlMask[r]) {
-        ctlSums.A += sigA[r][j];
-        ctlSums.C += sigC[r][j];
-        ctlSums.G += sigG[r][j];
-        ctlSums.T += sigT[r][j];
+        ctlSums.A += sA;
+        ctlSums.C += sC;
+        ctlSums.G += sG;
+        ctlSums.T += sT;
+      }
+
+      const tot4 = sA + sC + sG + sT;
+      const sRef = getColCh(r, j, refB);
+      for (const b of BASES) {
+        if (b === refB) continue;
+        const sCand = getColCh(r, j, b);
+        const pairRatio = sRef + sCand > 0 ? (sCand / (sRef + sCand)) * 100 : 0;
+        const totRatio = tot4 > 0 ? (sCand / tot4) * 100 : 0;
+        const isPrimary = callB === b;
+        const isMixed = pairRatio >= cutPerSample[r] && totRatio >= cutPerSample[r] * 0.5;
+        if (isPrimary || isMixed) {
+          evidCount[b]++;
+          evidFracSum[b] += isPrimary && tot4 === 0 ? 1 : totRatio / 100;
+          if (ctlMask[r]) ctlEvidCount[b]++;
+        }
       }
     }
 
-    let altB: 'A' | 'C' | 'G' | 'T' = 'A';
-    let bestAltSum = -1;
-    for (const b of BASES) {
-      if (b !== refB && ctlSums[b] > bestAltSum) {
-        bestAltSum = ctlSums[b];
-        altB = b;
+    let altB: 'A' | 'C' | 'G' | 'T' = refB === 'A' ? 'C' : 'A';
+    const hasAnyEvidence = BASES.some((b) => b !== refB && evidCount[b] > 0);
+
+    if (hasAnyEvidence) {
+      let bestScore = -1;
+      for (const b of BASES) {
+        if (b === refB || evidCount[b] === 0) continue;
+        const sc = evidCount[b] * 100 + evidFracSum[b] * 10 + ctlEvidCount[b] * 0.1;
+        if (sc > bestScore) {
+          bestScore = sc;
+          altB = b;
+        }
+      }
+    } else {
+      const ctlNonRefTotal = BASES.reduce(
+        (acc, b) => (b === refB ? acc : acc + ctlSums[b]),
+        0
+      );
+      const fallbackSums = ctlNonRefTotal > 0 ? ctlSums : allSums;
+      let bestAltSum = -1;
+      for (const b of BASES) {
+        if (b !== refB && fallbackSums[b] > bestAltSum) {
+          bestAltSum = fallbackSums[b];
+          altB = b;
+        }
       }
     }
     altPerCol[j] = altB;
 
-    const getCh = (r: number, b: 'A' | 'C' | 'G' | 'T') =>
-      b === 'A' ? sigA[r][j] : b === 'C' ? sigC[r][j] : b === 'G' ? sigG[r][j] : sigT[r][j];
-
     for (let r = 0; r < nr; r++) {
-      if (B[r][j] === '') continue;
-      const sRef = getCh(r, refB);
-      const sAlt = getCh(r, altB);
+      const callB = B[r][j];
+      if (callB === '') continue;
+
+      let sampleAlt = altB;
+      if (callB !== '-') {
+        const tot4 = sigA[r][j] + sigC[r][j] + sigG[r][j] + sigT[r][j];
+        const sRef = getColCh(r, j, refB);
+        let bestSampleSig = getColCh(r, j, altB);
+        for (const b of BASES) {
+          if (b === refB || b === altB) continue;
+          const sCand = getColCh(r, j, b);
+          const pairRatio = sRef + sCand > 0 ? (sCand / (sRef + sCand)) * 100 : 0;
+          const totRatio = tot4 > 0 ? (sCand / tot4) * 100 : 0;
+          const hasOwnEvidence =
+            callB === b || (pairRatio >= cutPerSample[r] && totRatio >= cutPerSample[r] * 0.5);
+          if (hasOwnEvidence && sCand > bestSampleSig) {
+            bestSampleSig = sCand;
+            sampleAlt = b;
+          }
+        }
+      }
+
+      const sRef = getColCh(r, j, refB);
+      const sAlt = getColCh(r, j, sampleAlt);
       if (sRef + sAlt > 0) {
         M[r][j] = (sAlt / (sRef + sAlt)) * 100;
-        MN[r][j] = altB;
+        MN[r][j] = sampleAlt;
       }
     }
   }
-
-  // Cutoff per sample: half of smallest expected allele ratio 1/ploidy (min 10%), or custom %
-  const cutPerSample = activeSamples.map((s) =>
-    settings.mafMode === 'auto'
-      ? Math.max(10, 50 / Math.max(1, s.ploidy || 2))
-      : settings.mafCut * 100
-  );
 
   // Build Variant Sites table matching R's site classification & consecutive DEL merging
   const rawSites: VariantSite[] = [];
@@ -1483,14 +1562,46 @@ export function callVariants(
 
     let nMulti = 0;
     let maxMaf = -Infinity;
+    const extraMixedAlleles = new Set<'A' | 'C' | 'G' | 'T'>();
+
     for (let r = 0; r < nr; r++) {
       const val = M[r][j];
+      let sampleIsMulti = false;
       if (Number.isFinite(val)) {
         if (val > maxMaf) maxMaf = val;
+        const mn = MN[r][j];
+        if (
+          val >= cutPerSample[r] &&
+          (mn === 'A' || mn === 'C' || mn === 'G' || mn === 'T') &&
+          mn !== maj
+        ) {
+          extraMixedAlleles.add(mn);
+        }
         if (val >= cutPerSample[r] && val <= 100 - cutPerSample[r]) {
-          nMulti++;
+          sampleIsMulti = true;
         }
       }
+
+      // Also capture secondary peak when primary call itself differs from maj/REF (e.g. FASTA=C, CTRL=A, Sample=A/G)
+      const callB = B[r][j];
+      if (
+        (callB === 'A' || callB === 'C' || callB === 'G' || callB === 'T') &&
+        callB !== maj
+      ) {
+        const sPrim = getColCh(r, j, callB);
+        if (sPrim > 0) {
+          for (const b2 of BASES) {
+            if (b2 === callB || b2 === maj) continue;
+            const sSec = getColCh(r, j, b2);
+            if (sSec > 0 && (sSec / (sPrim + sSec)) * 100 >= cutPerSample[r]) {
+              sampleIsMulti = true;
+              extraMixedAlleles.add(b2);
+            }
+          }
+        }
+      }
+
+      if (sampleIsMulti) nMulti++;
     }
 
     let anyIns = false;
@@ -1520,7 +1631,12 @@ export function callVariants(
         }
       }
     }
-    if (nMulti > 0) types.add('SNP'); // secondary peak = base substitution signal
+    if (settings.detectMixed && nMulti > 0) {
+      types.add('SNP'); // secondary peak = base substitution signal
+      for (const b of extraMixedAlleles) {
+        if (!nonRefAlleles.includes(b)) nonRefAlleles.push(b);
+      }
+    }
     if (anyIns) types.add('INS');
 
     let siteType: VariantType = 'SNP';
@@ -1667,4 +1783,125 @@ export function callVariants(
     insMatrix,
     keepMask,
   };
+}
+
+/**
+ * Collect left-aligned DEL and INS candidate haplotypes from a first-pass VariantResult
+ * so reads carrying those alleles can be consistently placed in a second alignment pass.
+ */
+export function collectIndelHaplotypes(
+  vr: VariantResult,
+  bundle: AlignmentBundle
+): IndelHaplotype[] {
+  if (!bundle.hasRef || !bundle.refSeq || bundle.refSeq.length === 0) {
+    return [];
+  }
+  const refSeq = bundle.refSeq;
+  const refStart = bundle.refStart;
+  const out: IndelHaplotype[] = [];
+  const seen = new Set<string>();
+
+  for (const site of vr.sites) {
+    const toks = String(site.alt || '')
+      .split('/')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const foundInsLens = new Set<number>();
+
+    for (const tok of toks) {
+      if (tok === '-' && (site.type === 'DEL' || site.type === 'MIX')) {
+        const norm = leftAlignDeletion(refSeq, refStart, site.pos, 1);
+        const key = `DEL:${norm.pos}:${norm.len}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ kind: 'DEL', pos: norm.pos, len: norm.len });
+        }
+      } else {
+        const dm = /^del\s+(\d+)\s*bp(\?)?$/i.exec(tok);
+        if (dm) {
+          const len = parseInt(dm[1], 10);
+          const isPutative = Boolean(dm[2]);
+          if (len > 0 && !(isPutative && site.type === 'MIX' && len === 1)) {
+            const norm = leftAlignDeletion(refSeq, refStart, site.pos, len);
+            const key = `DEL:${norm.pos}:${norm.len}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              out.push({ kind: 'DEL', pos: norm.pos, len: norm.len });
+            }
+          }
+        }
+      }
+    }
+
+    const col = site.pos - vr.cmin;
+    if (col >= 0 && col < vr.L && (site.type === 'INS' || site.type === 'MIX')) {
+      for (const [sid, insArr] of Object.entries(vr.insMatrix)) {
+        if (insArr[col] !== 1) continue;
+        const rd = bundle.reads[sid];
+        if (!rd || !rd.ok) continue;
+        const at = rd.coord.indexOf(site.pos);
+        if (at < 0) continue;
+        const seq: BaseChar[] = [];
+        for (let i = at + 1; i < rd.coord.length && rd.coord[i] === NO_COORD; i++) {
+          const b = rd.p1[i];
+          seq.push(b === 'A' || b === 'C' || b === 'G' || b === 'T' ? b : 'N');
+        }
+        if (seq.length > 0) {
+          foundInsLens.add(seq.length);
+          const norm = leftAlignInsertion(refSeq, refStart, site.pos, seq);
+          const key = `INS:${norm.pos}:${norm.seq.join('')}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            out.push({ kind: 'INS', pos: norm.pos, seq: norm.seq });
+          }
+        }
+      }
+    }
+
+    // Fallback for partial-indel `ins Nbp?` sites whose raw NO_COORD run sat inside the frameshift mask
+    for (const tok of toks) {
+      const im = /^ins\s+(\d+)\s*bp(\?)?$/i.exec(tok);
+      if (!im) continue;
+      const insLen = parseInt(im[1], 10);
+      const isPutative = Boolean(im[2]);
+      if (insLen <= 0 || (isPutative && site.type === 'MIX' && insLen === 1)) continue;
+      if (foundInsLens.has(insLen)) continue;
+
+      for (const rd of Object.values(bundle.reads)) {
+        if (!rd.ok || rd.alnEnd < rd.alnStart) continue;
+        let anchor = NaN;
+        let runStart = -1;
+        let runLen = 0;
+        for (let i = rd.alnStart; i <= rd.alnEnd + 1; i++) {
+          const c = i <= rd.alnEnd ? rd.coord[i] : 0;
+          if (i <= rd.alnEnd && c === NO_COORD) {
+            if (runLen === 0) runStart = i;
+            runLen++;
+          } else {
+            if (
+              runLen === insLen &&
+              Number.isFinite(anchor) &&
+              Math.abs(anchor - site.pos) <= 30
+            ) {
+              const seq: BaseChar[] = [];
+              for (let k = runStart; k < runStart + runLen; k++) {
+                const b = rd.p1[k];
+                seq.push(b === 'A' || b === 'C' || b === 'G' || b === 'T' ? b : 'N');
+              }
+              const norm = leftAlignInsertion(refSeq, refStart, anchor, seq);
+              const key = `INS:${norm.pos}:${norm.seq.join('')}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                out.push({ kind: 'INS', pos: norm.pos, seq: norm.seq });
+              }
+            }
+            runLen = 0;
+            if (i <= rd.alnEnd) anchor = c;
+          }
+        }
+      }
+    }
+  }
+
+  return out;
 }

@@ -4,8 +4,9 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import { parseTraceBuffer } from '../src/core/traceFile';
-import { alignAllReads, parseFastaReference } from '../src/core/aligner';
-import { callVariants, diagnosePloidyForRead } from '../src/core/variantCaller';
+import { alignAllReads, parseFastaReference, refineIndelAlignments } from '../src/core/aligner';
+import { callVariants, collectIndelHaplotypes, diagnosePloidyForRead } from '../src/core/variantCaller';
+import { NO_COORD } from '../src/types/sanger';
 import { generateVcfContent } from '../src/utils/localDbAndVcf';
 
 const D = process.env.SANGER_TEST_DATA || path.join(__dirname, 'data');
@@ -97,8 +98,48 @@ describe.skipIf(!haveTc8)('real data ploidy & mitotic recombination (PC_FM_TC8)'
     }
     const ref = parseFastaReference(fs.readFileSync(path.join(dir, 'REF_PC_chr10.fasta'), 'utf8'));
     const S = files.map((f) => ({ id: f, file: f, name: f, use: true, sel: false, ctl: f.includes('_PC_'), ploidy: 3, ploidyEst: null } as any));
-    const al = alignAllReads(cores, ref);
-    const vr = callVariants(al, S, settings);
+    let al = alignAllReads(cores, ref);
+    let vr = callVariants(al, S, settings);
+    const indels = collectIndelHaplotypes(vr, al);
+    if (al.hasRef && indels.length > 0) {
+      const r = refineIndelAlignments(al, indels);
+      if (r.changed.length > 0) {
+        al = r.bundle;
+        vr = callVariants(al, S, settings);
+      }
+    }
+
+    // Check left-aligned 5-bp DEL gaps across all 6 samples in 211320..211345
+    const gapsInWindow = (f: string) => {
+      const rd = al.reads[f];
+      const out: string[] = [];
+      let prev = NaN;
+      for (let i = rd.alnStart; i <= rd.alnEnd; i++) {
+        const c = rd.coord[i];
+        if (c === NO_COORD) continue;
+        if (Number.isFinite(prev) && c - prev > 1 && prev >= 211320 && c <= 211345) {
+          out.push(`${prev + 1}..${c - 1}`);
+        }
+        prev = c;
+      }
+      return out;
+    };
+
+    expect(gapsInWindow('0.21_TC4-1_chr10_0.21Mb_F.ab1')).toEqual(['211329..211333']);
+    expect(gapsInWindow('0.21_TC4-2_chr10_0.21Mb_F.ab1')).toEqual(['211329..211333']);
+    expect(gapsInWindow('0.21_TC4-3_chr10_0.21Mb_F.ab1')).toEqual(['211329..211333']);
+    expect(gapsInWindow('0.21_PC_chr10_0.21Mb_F.ab1')).toEqual([]);
+    expect(gapsInWindow('0.21_TC8-1_chr10_0.21Mb_F.ab1')).toEqual([]);
+    expect(gapsInWindow('0.21_TC8-3_chr10_0.21Mb_F.ab1')).toEqual([]);
+
+    for (const tc4 of [
+      '0.21_TC4-1_chr10_0.21Mb_F.ab1',
+      '0.21_TC4-2_chr10_0.21Mb_F.ab1',
+      '0.21_TC4-3_chr10_0.21Mb_F.ab1',
+    ]) {
+      const ev = vr.events.find((e) => e.sampleId === tc4);
+      expect(ev?.bp).toBe(211329);
+    }
     const readMasks: Record<string, Uint8Array> = {};
     for (const f of files) {
       const rd = al.reads[f];
@@ -133,5 +174,75 @@ describe.skipIf(!haveTc8)('real data ploidy & mitotic recombination (PC_FM_TC8)'
     const tc8_3 = diagOf('0.21_TC8-3_chr10_0.21Mb_F.ab1');
     expect(tc8_3.estimatedPloidy).toBe(3);
     expect(tc8_3.isMitoticRecomb).toBe(true);
+  });
+});
+
+const haveTc9 = fs.existsSync(path.join(D, 'chr03_1203053', 'TC9_SNV'));
+describe.skipIf(!haveTc9)('real data de novo SNV with homozygous CTRL (chr03_1203053/TC9_SNV)', () => {
+  it('calls chr03:1203053 C>A heterozygous SNV in TC9 F/R while WL CTRL F/R remains homozygous C', () => {
+    const dir = path.join(D, 'chr03_1203053', 'TC9_SNV');
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.ab1')).sort();
+    const cores: any = {};
+    for (const f of files) {
+      const b = fs.readFileSync(path.join(dir, f));
+      cores[f] = parseTraceBuffer(
+        b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer,
+        f,
+        f
+      );
+    }
+    const ref = parseFastaReference(fs.readFileSync(path.join(dir, 'reference.fasta'), 'utf8'));
+    const al = alignAllReads(cores, ref);
+
+    for (const ploidy of [2, 3]) {
+      const S = files.map((f) => ({
+        id: f,
+        file: f,
+        name: f,
+        use: true,
+        sel: false,
+        ctl: f.startsWith('WL'),
+        ploidy,
+        ploidyEst: null,
+      } as any));
+
+      const vr = callVariants(al, S, settings);
+      const site = vr.sites.find((s) => s.pos === 1203053);
+      expect(site).toBeDefined();
+      expect(site?.type).toBe('SNP');
+      expect(site?.ref).toBe('C');
+      expect(site?.alt).toBe('A');
+      expect(site?.multiCount).toBe(2);
+
+      for (const f of files) {
+        const r = site!.ratios[f];
+        if (f.startsWith('TC9')) {
+          expect(r).toBeGreaterThan(28);
+          expect(r).toBeLessThan(55);
+        } else {
+          expect(r).toBeLessThan(10);
+        }
+      }
+
+      if (ploidy === 2) {
+        const vcf = generateVcfContent({
+          variantResult: vr,
+          samples: S,
+          reads: al.reads,
+          chromName: 'chr03',
+          hasRef: true,
+        });
+        const rec = vcf
+          .split('\n')
+          .filter((l) => l && !l.startsWith('#'))
+          .map((l) => l.split('\t'))
+          .find((r) => r[1] === '1203053')!;
+        expect(rec.slice(1, 5)).toEqual(['1203053', '.', 'C', 'A']);
+        const gts = rec.slice(9).map((c) => c.split(':')[0]);
+        files.forEach((f, idx) => {
+          expect(gts[idx]).toBe(f.startsWith('TC9') ? '0/1' : '0/0');
+        });
+      }
+    }
   });
 });

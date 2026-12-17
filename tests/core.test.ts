@@ -307,3 +307,123 @@ describe('VCF export: INS sequence, GT with sample ploidy, no BC', () => {
     for (const c of r.slice(9)) expect(c.split(':')[0].split('/').length).toBe(3);
   });
 });
+
+describe('de novo SNV calling when CTRL is homozygous REF with background noise', () => {
+  const vcfRecs = (txt: string) =>
+    txt.split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split('\t'));
+
+  it('calls heterozygous SNV in non-CTRL sample even when primary base p1 equals REF and CTRL has different-channel noise', () => {
+    const r0 = ref[300];
+    const others = [...'ACGT'].filter((b) => b !== r0);
+    const trueAlt = others[0];
+    const noiseBase = others[1];
+    const sl = ref.slice(150, 450);
+
+    // CTRL has 7% noise in noiseBase (0% trueAlt); Sample has 38% trueAlt (p1 still r0)
+    const cores = {
+      ctl: parseTraceBuffer(makeAb1(sl, { 150: [noiseBase, 0.07] }), 'ctl', 'ctl.ab1'),
+      mut: parseTraceBuffer(makeAb1(sl, { 150: [trueAlt, 0.62] }), 'mut', 'mut.ab1'), // 0.62 / 1.62 ~= 38.3%
+    };
+    const samples = [
+      { ...S('ctl'), ctl: true, ploidy: 2 },
+      { ...S('mut'), ctl: false, ploidy: 2 },
+    ];
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    const vr = callVariants(al, samples, settings);
+
+    const site = vr.sites.find((s) => s.pos === 301);
+    expect(site).toBeDefined();
+    expect(site?.type).toBe('SNP');
+    expect(site?.ref).toBe(r0);
+    expect(site?.alt).toBe(trueAlt);
+    expect(site!.ratios.mut).toBeGreaterThan(30);
+    expect(site!.ratios.ctl).toBeLessThan(5);
+
+    const vcf = generateVcfContent({
+      variantResult: vr,
+      samples,
+      reads: al.reads,
+      chromName: 'ref',
+      hasRef: true,
+      refLength: ref.length,
+    });
+    const rec = vcfRecs(vcf).find((r) => r[1] === '301')!;
+    expect(rec[3]).toBe(r0);
+    expect(rec[4]).toBe(trueAlt);
+    expect(rec.slice(9).map((c) => c.split(':')[0])).toEqual(['0/0', '0/1']);
+  });
+
+  it('computes 100% allele ratio (not NaN) on homozygous de novo SNV when CTRL is homozygous REF with noise', () => {
+    const r0 = ref[300];
+    const others = [...'ACGT'].filter((b) => b !== r0);
+    const trueAlt = others[0];
+    const noiseBase = others[1];
+    const mutSeq = ref.slice(0, 300) + trueAlt + ref.slice(301);
+
+    const cores = {
+      ctl: parseTraceBuffer(makeAb1(ref.slice(150, 450), { 150: [noiseBase, 0.08] }), 'ctl', 'ctl.ab1'),
+      mut: parseTraceBuffer(makeAb1(mutSeq.slice(150, 450)), 'mut', 'mut.ab1'),
+    };
+    const samples = [
+      { ...S('ctl'), ctl: true, ploidy: 2 },
+      { ...S('mut'), ctl: false, ploidy: 2 },
+    ];
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    const vr = callVariants(al, samples, settings);
+    const site = vr.sites.find((s) => s.pos === 301)!;
+    expect(site.alt).toBe(trueAlt);
+    expect(site.ratios.mut).toBeGreaterThan(98);
+
+    const vcf = generateVcfContent({
+      variantResult: vr,
+      samples,
+      reads: al.reads,
+      chromName: 'ref',
+      hasRef: true,
+      refLength: ref.length,
+    });
+    const rec = vcfRecs(vcf).find((r) => r[1] === '301')!;
+    expect(rec.slice(9).map((c) => c.split(':')[0])).toEqual(['0/0', '1/1']);
+  });
+
+  it('captures both non-REF alleles at a triallelic mixed site across samples', () => {
+    const r0 = ref[300];
+    const others = [...'ACGT'].filter((b) => b !== r0);
+    const alt1 = others[0];
+    const alt2 = others[1];
+    const sl = ref.slice(150, 450);
+
+    const cores = {
+      ctl: parseTraceBuffer(makeAb1(sl), 'ctl', 'ctl.ab1'),
+      s1: parseTraceBuffer(makeAb1(sl, { 150: [alt1, 0.7] }), 's1', 's1.ab1'), // ~41% alt1
+      s2: parseTraceBuffer(makeAb1(sl, { 150: [alt2, 0.7] }), 's2', 's2.ab1'), // ~41% alt2
+    };
+    const samples = [
+      { ...S('ctl'), ctl: true, ploidy: 2 },
+      { ...S('s1'), ctl: false, ploidy: 2 },
+      { ...S('s2'), ctl: false, ploidy: 2 },
+    ];
+    const al = alignAllReads(cores, parseFastaReference(fa(ref)));
+    const vr = callVariants(al, samples, settings);
+    const site = vr.sites.find((s) => s.pos === 301)!;
+    expect(site.alt.split('/').sort()).toEqual([alt1, alt2].sort());
+
+    const vcf = generateVcfContent({
+      variantResult: vr,
+      samples,
+      reads: al.reads,
+      chromName: 'ref',
+      hasRef: true,
+      refLength: ref.length,
+    });
+    const rec = vcfRecs(vcf).find((r) => r[1] === '301')!;
+    const vcfAlts = rec[4].split(',');
+    const idx1 = vcfAlts.indexOf(alt1) + 1;
+    const idx2 = vcfAlts.indexOf(alt2) + 1;
+    expect(rec.slice(9).map((c) => c.split(':')[0])).toEqual([
+      '0/0',
+      `0/${idx1}`,
+      `0/${idx2}`,
+    ]);
+  });
+});

@@ -217,10 +217,11 @@ export class SvgVectorContext implements VectorDrawContext {
   }
 
   fillRect(x: number, y: number, w: number, h: number): void {
-    const c = parseColor(this.fillStyle);
-    const fillHex = this.fillStyle.startsWith('rgba')
+    const rawFill = typeof this.fillStyle === 'string' && this.fillStyle.length > 0 ? this.fillStyle : '#000000';
+    const c = parseColor(rawFill);
+    const fillHex = rawFill.startsWith('rgba')
       ? `rgb(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)})`
-      : this.fillStyle;
+      : rawFill;
     const opAttr = c.a < 0.999 ? ` fill-opacity="${c.a.toFixed(3)}"` : '';
     const gx = (this.tx + x * this.sx).toFixed(2);
     const gy = (this.ty + y * this.sy).toFixed(2);
@@ -232,13 +233,17 @@ export class SvgVectorContext implements VectorDrawContext {
   }
 
   strokeRect(x: number, y: number, w: number, h: number): void {
+    const strokeCol =
+      typeof this.strokeStyle === 'string' && this.strokeStyle.length > 0
+        ? this.strokeStyle
+        : '#000000';
     const gx = (this.tx + x * this.sx).toFixed(2);
     const gy = (this.ty + y * this.sy).toFixed(2);
     const gw = (w * this.sx).toFixed(2);
     const gh = (h * this.sy).toFixed(2);
     this.elements.push(
       `<rect x="${gx}" y="${gy}" width="${gw}" height="${gh}" fill="none" stroke="${escapeXml(
-        this.strokeStyle
+        strokeCol
       )}" stroke-width="${(this.lineWidth * this.sx).toFixed(2)}"${this.clipAttr()}/>`
     );
   }
@@ -253,6 +258,10 @@ export class SvgVectorContext implements VectorDrawContext {
 
   stroke(): void {
     if (this.pathOps.length < 2) return;
+    const strokeCol =
+      typeof this.strokeStyle === 'string' && this.strokeStyle.length > 0
+        ? this.strokeStyle
+        : '#000000';
     const dParts: string[] = [];
     for (const op of this.pathOps) {
       const gx = (this.tx + op.x * this.sx).toFixed(2);
@@ -263,7 +272,7 @@ export class SvgVectorContext implements VectorDrawContext {
     if (dParts.length < 2) return;
     this.elements.push(
       `<path d="${dParts.join(' ')}" fill="none" stroke="${escapeXml(
-        this.strokeStyle
+        strokeCol
       )}" stroke-width="${(this.lineWidth * this.sx).toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"${this.clipAttr()}/>`
     );
   }
@@ -279,6 +288,8 @@ export class SvgVectorContext implements VectorDrawContext {
 
   fillText(text: string, x: number, y: number): void {
     if (!text) return;
+    const fillCol =
+      typeof this.fillStyle === 'string' && this.fillStyle.length > 0 ? this.fillStyle : '#000000';
     const { sizePx, bold } = parseFont(this.font);
     const scaledSize = +(sizePx * this.sy).toFixed(2);
     const anchor =
@@ -294,7 +305,7 @@ export class SvgVectorContext implements VectorDrawContext {
     if (tf) {
       this.elements.push(
         `<text x="0" y="${yOffset.toFixed(2)}" font-family="Arial, Helvetica, sans-serif" font-size="${scaledSize}"${weightAttr} fill="${escapeXml(
-          this.fillStyle
+          fillCol
         )}" text-anchor="${anchor}"${tf}${this.clipAttr()}>${escapeXml(text)}</text>`
       );
     } else {
@@ -302,7 +313,7 @@ export class SvgVectorContext implements VectorDrawContext {
       const gy = (this.ty + y * this.sy + yOffset).toFixed(2);
       this.elements.push(
         `<text x="${gx}" y="${gy}" font-family="Arial, Helvetica, sans-serif" font-size="${scaledSize}"${weightAttr} fill="${escapeXml(
-          this.fillStyle
+          fillCol
         )}" text-anchor="${anchor}"${this.clipAttr()}>${escapeXml(text)}</text>`
       );
     }
@@ -612,7 +623,13 @@ export function triggerTextDownload(content: string, mimeType: string, filename:
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
-  a.click();
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } else {
+    a.click();
+  }
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
@@ -622,6 +639,12 @@ export function triggerBinaryDownload(bytes: Uint8Array, mimeType: string, filen
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
-  a.click();
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } else {
+    a.click();
+  }
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }

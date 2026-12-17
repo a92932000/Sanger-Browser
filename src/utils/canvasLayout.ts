@@ -1,20 +1,21 @@
-import { AlignedRead, SampleMeta } from '../types/sanger';
+import { AlignedRead, SampleMeta, VariantType } from '../types/sanger';
 
-export const VAR_DARK: Record<string, string> = {
-  SNP: '#E6B800',
-  DEL: '#DC2626',
-  INS: '#9333EA',
-  MIXED: '#EA580C',
+export const VAR_DARK: Record<VariantType, string> = {
+  SNP: '#C99A00',
+  DEL: '#C2185B',
+  INS: '#7E4BB5',
+  MIX: '#E07000',
 };
 
 export const ANNOT_PAL = [
-  '#0EA5E9',
-  '#8B5CF6',
-  '#10B981',
-  '#F59E0B',
-  '#EC4899',
-  '#14B8A6',
-  '#6366F1',
+  '#2B7BBA',
+  '#D9822B',
+  '#3C9D5A',
+  '#A4469A',
+  '#C0392B',
+  '#16A085',
+  '#7F8C8D',
+  '#B7950B',
 ];
 
 export function formatSampleLabel(

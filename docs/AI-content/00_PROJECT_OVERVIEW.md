@@ -12,6 +12,7 @@
 - **Multi-Format Trace Parsing**: Magic-byte auto-detection supporting Applied Biosystems ABIF (`.ab1`, `.abi`, with strict bounds validation and unsigned 16-bit `PLOC` peak positions) and Staden SCF v2/v3 (`.scf`, including delta-delta decompression).
 - **Reference-Guided & Anchor-Free Alignment**:
   - Aligns forward and reverse-complement reads against single or merged multi-FASTA references across Upload, Folder, and Database modes (`chr:start-end(strand)` header parsing) or builds an anchor-free de novo consensus when no FASTA reference is provided.
+  - Performs **Two-Pass Alternate-Haplotype INDEL Left-Alignment** (`collectIndelHaplotypes` + `refineIndelAlignments`) for both `DEL` and `INS` variants (`bcftools norm` convention), ensuring identical mixed/polyploid repeat deletions or insertions align and render consistently across biological replicates.
 - **Polyploid Variant Calling, Multi-Control Ploidy & Mitotic Recombination Inference**:
   - Calls `SNP`/`DEL`/`INS`/`MIX` variants and detects heterozygous/polyploid frameshift indels (`detectPartialIndels` across shifts $k \in [-10, 10]$, including 1-bp partial deletion normalization).
   - Performs **Multi-Control Calibrated Ploidy Estimation (`2x`–`6x`)** using INDEL-masked isolated SNPs (`keepMask`), directed allele-specific dye-odds projection, Control-anchored Loss of Heterozygosity (`LOH`) preservation, copy-neutral Mitotic Recombination (`MR` / `1:2 → 2:1` allele swap) detection, nested-ploidy exclusive ratio gating (`2x ⊂ 4x`, `2x/3x ⊂ 6x`), Leave-One-Out (`LOO`) stability & outlier diagnostics, and interactive cohort-wide SNP site selection.
@@ -23,8 +24,10 @@
 ## 3. Repository Structure
 ```text
 sanger-browser-web/
+├── README.md                        # English project overview, quick start & GitHub Pages deployment URL
 ├── AGENTS.md                        # AI assistant operational rules & architectural invariants
 ├── docs/AI-content/                 # Structured project documentation
+├── tests/                           # Vitest unit & golden real-data test suites (56 tests)
 └── src/
     ├── App.tsx                      # Root controller: WorkspaceView routing, Worker lifecycle, project/bookmark/recovery handlers
     ├── styles.css                   # Design tokens, workspace layout, modal styles & toast stack
@@ -39,8 +42,8 @@ sanger-browser-web/
     │   ├── traceFile.ts             # Magic-byte router (ABIF vs SCF)
     │   ├── abifParser.ts            # ABIF binary directory parser & own-peak signal extractor
     │   ├── scfParser.ts             # Staden SCF v2/v3 parser
-    │   ├── aligner.ts               # K-mer windowing + Gotoh affine-gap Smith-Waterman + consensus builder
-    │   └── variantCaller.ts         # 5-stage masking, partial indel detector, allele ratio & site classifier
+    │   ├── aligner.ts               # K-mer windowing + Gotoh affine-gap SW + two-pass DEL/INS left-alignment + consensus builder
+    │   └── variantCaller.ts         # 5-stage masking, partial indel detector, haplotype collector, ploidy/MR & site classifier
     ├── utils/
     │   ├── baseCallDisplay.ts       # Shared hetero/major base-call resolver & label renderer
     │   ├── canvasLayout.ts          # Shared variant palettes, sample label formatter & text-width measurer

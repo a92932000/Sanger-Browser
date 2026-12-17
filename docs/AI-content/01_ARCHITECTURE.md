@@ -21,7 +21,7 @@ Three isolated IndexedDB databases manage client-side persistence across reloads
 ## 3. Web Worker Pipeline & Session Caching (`src/workers/bio.worker.ts`)
 All heavy binary parsing, sequence alignment, and variant calling run inside a dedicated module Web Worker (`bio.worker.ts`):
 
-- **Stateful Worker Cache & Shared Post-Alignment Pipeline (`runAlignAndCall`)**: The worker retains `cachedSessionId`, `cachedCores`, and `cachedAlignment` in memory, funneling `PARSE_AND_ALIGN`, `APPEND_AND_ALIGN`, and `REALIGN_ONLY` through a unified `runAlignAndCall()` pipeline that executes `callVariants()` first to obtain 5-stage `keepMask` arrays, builds per-read clean masks (`readMasks`), and then runs multi-control calibrated `estimatePloidyForRead()` for every read.
+- **Stateful Worker Cache & Shared Post-Alignment Pipeline (`runAlignAndCall`)**: The worker retains `cachedSessionId`, `cachedCores`, and `cachedAlignment` in memory, funneling `PARSE_AND_ALIGN`, `APPEND_AND_ALIGN`, and `REALIGN_ONLY` through a unified `runAlignAndCall()` pipeline that executes first-pass `callVariants()`, collects left-aligned `DEL` and `INS` haplotypes (`collectIndelHaplotypes`), refines read alignments against alternate haplotypes in reference mode (`refineIndelAlignments`, running a second-pass `callVariants()` when coordinates change), builds per-read clean masks (`readMasks` from 5-stage `keepMask`), and runs multi-control calibrated `estimatePloidyForRead()` for every read.
   - `PARSE_AND_ALIGN`: Clears cache, parses incoming `ArrayBuffer`s (transferred zero-copy via `Transferable`), aligns all reads, estimates ploidy, and calls variants.
   - `APPEND_AND_ALIGN`: Parses only newly added files, merges into `cachedCores`, re-aligns combined reads, and returns only `addedCores` (`isDeltaCores: true`) to minimize structured-clone overhead.
   - `REALIGN_ONLY`: Re-runs `alignAllReads` and `callVariants` using `cachedCores` when the user switches FASTA reference entries, modifies `trim5`/`trim3`, or deletes samples (`keepIds`).
@@ -43,5 +43,5 @@ Sanger trace samples are evenly spaced in time, whereas aligned bases have varia
 ## 6. Unified Vector Rendering (`src/utils/vectorCanvas.ts`)
 All three graphical views (`ChromatogramCanvas`, `HeatmapView`, `SitePanelsView`) draw against the `VectorDrawContext` interface, which is implemented by:
 - Native `CanvasRenderingContext2D` (screen rendering & high-DPI PNG export, plus screen-only interactive overlays such as the red center-position triangle at `layout.hdrH - 29` and hover signal HUD)
-- `SvgVectorContext` (generates standalone XML `<svg>` with `<clipPath>` and rotated `<text>`)
+- `SvgVectorContext` (generates standalone XML `<svg>` with `<clipPath>`, rotated `<text>`, and null-safe CSS colour fallback matching `PdfVectorContext`)
 - `PdfVectorContext` (generates raw PDF 1.4 byte streams with Type1 Helvetica/Helvetica-Bold fonts, transformation matrices `Tm`, and white-premixed alpha fills)

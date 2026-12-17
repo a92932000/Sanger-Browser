@@ -3,8 +3,8 @@
 ## 1. Completed & Production-Ready Modules (v1.0.10)
 - **Core Bioinformatics Engine (`src/core/*`)**:
   - `abifParser.ts`, `scfParser.ts`, `traceFile.ts`: Complete binary parsing with bounds validation, unsigned 16-bit `PLOC` support, shared `monotonizePeakPos`, dye mapping, quality extraction, and local-maxima own-peak signal extraction.
-  - `aligner.ts`: Complete Gotoh affine-gap Smith-Waterman aligner with empty-read guard, 11-mer windowing for references, multi-FASTA genomic coordinate parsing, and iterative anchor-free consensus assembly.
-  - `variantCaller.ts`: Complete 5-stage masking with `keepMask` export, 1-bp deletion normalization fix, multi-control calibrated ploidy & mitotic recombination estimator (`2x`–`6x`, preserving LOH, `1:2 → 2:1` allele swaps via directed dye-odds projection, nested-ploidy exclusive ratio gating, BIC penalty, and Leave-One-Out outlier diagnostics), and consecutive deletion grouping.
+  - `aligner.ts`: Complete Gotoh affine-gap Smith-Waterman aligner with empty-read guard, 11-mer windowing for references, multi-FASTA genomic coordinate parsing, two-pass alternate-haplotype left-alignment refinement for `DEL` and `INS` (`leftAlignDeletion`, `leftAlignInsertion`, `refineIndelAlignments`), and iterative anchor-free consensus assembly.
+  - `variantCaller.ts`: Complete 5-stage masking with `keepMask` export, 1-bp deletion normalization fix, `collectIndelHaplotypes` (`DEL` & `INS`) for two-pass refinement, multi-control calibrated ploidy & mitotic recombination estimator (`2x`–`6x`, preserving LOH, `1:2 → 2:1` allele swaps via directed dye-odds projection, nested-ploidy exclusive ratio gating, BIC penalty, and Leave-One-Out outlier diagnostics), and consecutive deletion grouping.
 - **State, Worker & Notification Bus (`src/store/*`, `src/workers/bio.worker.ts`, `src/utils/toast.ts`)**:
   - Dual-store separation (`analysisStore` vs `displayStore`, including persistent `letterMode` and `targetBaseWidthPx`), stateful worker core/alignment caching, delta-append ingestion, `(sessionId, requestId)` stale-response cancellation, and non-blocking `ToastContainer`.
 - **Workspace, Project & Bookmark System (`WorkspaceHome.tsx`, `WorkspacePanel.tsx`, `CreateBookmarkModal.tsx`, `ViewAllWorkspaceItemsModal.tsx`, `projectStorage.ts`, `bookmarkStorage.ts`)**:
@@ -19,13 +19,16 @@
 
 ## 2. Build & Verification Status
 - TypeScript (`tsc`) and Vite production bundle (`vite build`) pass with zero errors across all modules.
-- Automated Vitest suite passes **44/44 tests** (`tests/core.test.ts` 23/23, `tests/ploidy.test.ts` 15/15, and `tests/realdata.test.ts` 6/6 against golden & somatic variant datasets).
-- Version bumped to `v1.0.10` ready for upstream push.
+- Automated Vitest suite passes **56/56 tests** (`tests/core.test.ts` 26/26, `tests/ploidy.test.ts` 15/15, `tests/realdata.test.ts` 7/7, `tests/indelAlign.test.ts` 5/5, and `tests/svgExport.test.ts` 3/3).
+- Root English `README.md` added with live GitHub Pages deployment URL (`https://a92932000.github.io/Sanger-Browser/`).
+- Version maintained at `v1.0.10` ready for upstream push.
 
 ## Release v1.0.10 Milestone (Completed)
 - **Multi-Control Ploidy, LOH & Mitotic Recombination Engine**: Upgraded `diagnosePloidyForRead` / `estimatePloidyForRead` with `keepMask` INDEL filtering, multi-control empirical calibration, LOH preservation, directed dye-odds projection for copy-neutral Mitotic Recombination (`MR`), nested-ploidy exclusive ratio gating (`2x ⊂ 4x`, `2x/3x ⊂ 6x`), Leave-One-Out (`LOO`) stability/outlier diagnostics, and an all-English cohort-wide **Ploidy Statistics & SNP Site Review** modal.
 - **Multi-FASTA & Explicit CTRL Workflow**: Loaded and merged all region/folder FASTA references across Database and Folder modes, removed implicit first-sample CTRL defaulting, added Database dataset CTRL selection in `StartupWizardModal`, and added a missing-CTRL reminder banner plus live CTRL-change ploidy recomputation in `SamplesTabView`.
 - **Cross-Tab UI Synchronization & Core Hardening**: Shared `letterMode` (default `Hetero`) between `Chromatogram` and `Site Panels`, shared `hmFilter` between `Site Panels` and `Heatmap` with top-row `Display variants: X / Y` badges, defaulted `Site Panels` to show all sites with a sticky left sample-label canvas, added `ResizeObserver` to `OverviewBar`, unified IndexedDB `db.close()` lifecycle (`idbHelper.ts`), deduplicated worker/canvas helpers, and fixed 1-bp deletion normalization, ABIF `Uint16` `PLOC` bounds, and 1-based VCF deletion clamping.
+- **Two-Pass DEL/INS Left-Alignment & SVG Export Fix**: Added `collectIndelHaplotypes` + `refineIndelAlignments` so replicates carrying mixed/polyploid tandem-repeat deletions or insertions (such as `PC_FM_TC8` `TC4-1..3` `del 5bp` at `211329..211333`) align and render identically; unified `VAR_DARK: Record<VariantType, string>` (`MIX` key) across views, hardened `SvgVectorContext` against undefined style strings, routed `SitePanelsView` through `exportFigureWithRenderer` with `try/catch` toast reporting, and added root English `README.md` referencing `https://a92932000.github.io/Sanger-Browser/`.
+- **Evidence-Prioritized `ALT` Calling & `Heatmap` Hetero `Base calls` Sync**: Updated Stage-5 `callVariants()` (`variantCaller.ts`) to prioritize non-`REF` alleles supported by actual variant evidence across any active sample rather than `CTRL`-only signal sums (recovering de novo heterozygous/homozygous SNVs when `CTRL` is homozygous `REF`, such as `chr03:1203053` `C>A` in `TC9_SNV`), and synchronized `HeatmapView` `Base calls` mode with `letterMode === 'mirror'` so heterozygous calls (`C/A`) render cleanly and remain highlighted under `Differences only`.
 
 ## Release v1.0.9 Milestone (Completed)
 - **4-Step Setup Wizard**: Added drag-and-drop `.ab1`/`.scf`/folder/multi-FASTA staging with `Staged files` reordering, mandatory ploidy step, and CTRL verification.

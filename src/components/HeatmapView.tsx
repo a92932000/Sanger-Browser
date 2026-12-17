@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
-import { BASE_COL, BASE_FILL } from '../types/sanger';
+import { BASE_COL, BASE_FILL, isMapped } from '../types/sanger';
+import { resolveBaseCallPair } from '../utils/baseCallDisplay';
 import { VectorDrawContext } from '../utils/vectorCanvas';
 import {
   ExportConfig,
@@ -33,9 +34,11 @@ export const HeatmapView: React.FC = () => {
   const samples = useAnalysisStore((s) => s.samples);
   const variantResult = useAnalysisStore((s) => s.variantResult);
   const globalPloidy = useAnalysisStore((s) => s.globalPloidy);
+  const analysisSettings = useAnalysisStore((s) => s.settings);
 
   const mxType = useDisplayStore((s) => s.mxType);
   const diffOnly = useDisplayStore((s) => s.diffOnly);
+  const letterMode = useDisplayStore((s) => s.letterMode);
   const center = useDisplayStore((s) => s.center);
   const span = useDisplayStore((s) => s.span);
   const hmFilter = useDisplayStore((s) => s.hmFilter);
@@ -205,6 +208,21 @@ export const HeatmapView: React.FC = () => {
       }
     });
 
+    const coordToBaseIdx = new Map<string, Map<number, number>>();
+    if (mxType !== 'maf' && letterMode === 'mirror') {
+      active.forEach((s) => {
+        const rd = alignment.reads[s.id];
+        const map = new Map<number, number>();
+        if (rd && rd.ok) {
+          for (let b = 0; b < rd.coord.length; b++) {
+            const c = rd.coord[b];
+            if (isMapped(c)) map.set(Math.round(c), b);
+          }
+        }
+        coordToBaseIdx.set(s.id, map);
+      });
+    }
+
     active.forEach((sample, i) => {
       const y = topH + i * cell;
       const isFlipped = Boolean(alignment.reads[sample.id]?.flipped);
@@ -243,24 +261,77 @@ export const HeatmapView: React.FC = () => {
           }
         } else {
           const idx = pos - variantResult.cmin;
-          const gt =
+          const rawGt =
             idx >= 0 && idx < variantResult.L
               ? variantResult.baseMatrix[sample.id]?.[idx] || ''
               : '';
           const refBase =
             idx >= 0 && idx < variantResult.L ? variantResult.cons[idx] : '';
-          const isRef = gt === refBase;
+
+          let majorB = rawGt;
+          let minorB: string | null = null;
+          if (letterMode === 'mirror' && rawGt && rawGt !== '-' && rawGt !== 'N') {
+            const rd = alignment.reads[sample.id];
+            const bIdx = coordToBaseIdx.get(sample.id)?.get(pos);
+            if (rd && rd.ok && bIdx !== undefined) {
+              const pair = resolveBaseCallPair(
+                rd,
+                bIdx,
+                sample.ploidy || ploidy,
+                analysisSettings,
+                'mirror'
+              );
+              if (
+                pair.minorBase &&
+                pair.minorBase !== pair.majorBase &&
+                pair.minorBase !== 'N' &&
+                pair.minorBase !== '-'
+              ) {
+                majorB = pair.majorBase;
+                minorB = pair.minorBase;
+              }
+            }
+          }
+
+          const isHet = Boolean(minorB);
+          const isRef = !isHet && majorB === refBase;
+          const tintKey = isHet
+            ? minorB !== refBase
+              ? minorB!
+              : majorB
+            : majorB?.[0] || '';
           const bg =
-            diffOnly && isRef ? '#FFFFFF' : BASE_FILL[gt?.[0] || ''] || '#F1F1F1';
+            diffOnly && isRef ? '#FFFFFF' : BASE_FILL[tintKey] || '#F1F1F1';
           ctx.fillStyle = bg;
           ctx.fillRect(x + pad, y + pad, cell - pad * 2, cell - pad * 2);
 
-          if (gt && cell >= 14) {
-            ctx.fillStyle = BASE_COL[gt[0]] || '#333333';
-            ctx.font = isRef ? `${cellTextPx}px sans-serif` : `bold ${cellTextPx}px sans-serif`;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(diffOnly && isRef ? '.' : gt, x + cell / 2, y + cell / 2);
+          if (majorB && cell >= 14) {
+            if (isHet && minorB) {
+              const fitPx = Math.max(7, Math.min(cellTextPx, Math.floor(cell * 0.36)));
+              ctx.font = `bold ${fitPx}px sans-serif`;
+              ctx.textBaseline = 'middle';
+              const wMaj = ctx.measureText(majorB).width;
+              const wSlash = ctx.measureText('/').width;
+              const wMin = ctx.measureText(minorB).width;
+              let curX = x + cell / 2 - (wMaj + wSlash + wMin) / 2;
+              const midY = y + cell / 2;
+
+              ctx.textAlign = 'left';
+              ctx.fillStyle = BASE_COL[majorB] || '#333333';
+              ctx.fillText(majorB, curX, midY);
+              curX += wMaj;
+              ctx.fillStyle = '#64748B';
+              ctx.fillText('/', curX, midY);
+              curX += wSlash;
+              ctx.fillStyle = BASE_COL[minorB] || '#333333';
+              ctx.fillText(minorB, curX, midY);
+            } else {
+              ctx.fillStyle = BASE_COL[majorB[0]] || '#333333';
+              ctx.font = isRef ? `${cellTextPx}px sans-serif` : `bold ${cellTextPx}px sans-serif`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(diffOnly && isRef ? '.' : majorB, x + cell / 2, y + cell / 2);
+            }
           }
         }
       });
@@ -284,11 +355,13 @@ export const HeatmapView: React.FC = () => {
   }, [
     alignment,
     variantResult,
+    analysisSettings,
     active,
     filteredSites,
     mxType,
     mafCols,
     diffOnly,
+    letterMode,
     center,
     span,
     ploidy,

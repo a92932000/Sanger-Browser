@@ -551,3 +551,271 @@ export function alignAllReads(
     refStart: 1,
   };
 }
+
+export type IndelHaplotype =
+  | { kind: 'DEL'; pos: number; len: number }
+  | { kind: 'INS'; pos: number; seq: BaseChar[] };
+
+/**
+ * Left-align a deletion [pos, pos + len - 1] (1-based) on refSeq (bcftools-norm convention).
+ */
+export function leftAlignDeletion(
+  refSeq: BaseChar[],
+  refStart: number,
+  pos: number,
+  len: number
+): { pos: number; len: number } {
+  let p = pos;
+  while (p > refStart) {
+    const prevIdx = p - 1 - refStart;
+    const endIdx = p + len - 1 - refStart;
+    if (prevIdx < 0 || endIdx >= refSeq.length) break;
+    const a = refSeq[prevIdx];
+    const b = refSeq[endIdx];
+    if (a === 'N' || a !== b) break;
+    p--;
+  }
+  return { pos: p, len };
+}
+
+/**
+ * Left-align an insertion anchored immediately after 1-based coordinate `anchorPos` on refSeq.
+ */
+export function leftAlignInsertion(
+  refSeq: BaseChar[],
+  refStart: number,
+  anchorPos: number,
+  seq: BaseChar[]
+): { pos: number; seq: BaseChar[] } {
+  let p = anchorPos;
+  let s = [...seq];
+  const L = s.length;
+  if (L === 0) return { pos: p, seq: s };
+  while (p > refStart) {
+    const refIdx = p - refStart;
+    if (refIdx < 0 || refIdx >= refSeq.length) break;
+    const rb = refSeq[refIdx];
+    if (rb === 'N' || rb !== s[L - 1]) break;
+    s = [rb, ...s.slice(0, L - 1)];
+    p--;
+  }
+  return { pos: p, seq: s };
+}
+
+function buildAltSliceWithMap(
+  refSlice: BaseChar[],
+  sliceStartCoord: number,
+  edits: IndelHaplotype[]
+): { altSeq: BaseChar[]; altToRef: Int32Array } {
+  const n = refSlice.length;
+  const delMask = new Uint8Array(n);
+  const insAfter = new Map<number, BaseChar[]>();
+
+  for (const h of edits) {
+    if (h.kind === 'DEL') {
+      const s = h.pos - sliceStartCoord;
+      for (let k = Math.max(0, s); k < Math.min(n, s + h.len); k++) {
+        delMask[k] = 1;
+      }
+    } else {
+      const rIdx = h.pos - sliceStartCoord;
+      if (rIdx >= 0 && rIdx < n) {
+        insAfter.set(rIdx, h.seq);
+      }
+    }
+  }
+
+  const altSeq: BaseChar[] = [];
+  const altToRef: number[] = [];
+
+  for (let r = 0; r < n; r++) {
+    if (!delMask[r]) {
+      altSeq.push(refSlice[r]);
+      altToRef.push(sliceStartCoord + r);
+    }
+    const ins = insAfter.get(r);
+    if (ins) {
+      for (let k = 0; k < ins.length; k++) {
+        altSeq.push(ins[k]);
+        altToRef.push(NO_COORD);
+      }
+    }
+  }
+
+  return { altSeq, altToRef: Int32Array.from(altToRef) };
+}
+
+function indelEndPos(h: IndelHaplotype): number {
+  return h.kind === 'DEL' ? h.pos + h.len - 1 : h.pos + 1;
+}
+
+/**
+ * Second-pass alternate-haplotype INDEL alignment refinement (reference mode only).
+ *
+ * Mixed/polyploid Sanger traces carrying a DEL or INS inside a tandem repeat or homopolymer often have
+ * garbled downstream primary basecalls, breaking Smith-Waterman tie-breaking across replicates.
+ * Aligning each oriented read against both the wild-type reference slice and left-aligned alternate
+ * haplotype slices guarantees consistent left-aligned gap / insertion placement whenever
+ * `score(ALT) - score(REF) >= minScoreDelta` (default 0).
+ */
+export function refineIndelAlignments(
+  bundle: AlignmentBundle,
+  indels: IndelHaplotype[],
+  opts: { minScoreDelta?: number } = {}
+): { bundle: AlignmentBundle; changed: string[] } {
+  if (!bundle.hasRef || !bundle.refSeq || bundle.refSeq.length === 0 || indels.length === 0) {
+    return { bundle, changed: [] };
+  }
+
+  const minScoreDelta = opts.minScoreDelta ?? 0;
+  const refSeq = bundle.refSeq;
+  const refStart = bundle.refStart;
+  const sortedIndels = [...indels]
+    .sort((a, b) => a.pos - b.pos || (a.kind === 'DEL' ? a.len : a.seq.length) - (b.kind === 'DEL' ? b.len : b.seq.length))
+    .slice(0, 8);
+
+  const newReads: Record<string, AlignedRead> = { ...bundle.reads };
+  const changed: string[] = [];
+
+  for (const [sid, rd] of Object.entries(bundle.reads)) {
+    if (!rd.ok || rd.alnEnd < rd.alnStart || rd.p1.length === 0) continue;
+
+    let readMin = Infinity;
+    let readMax = -Infinity;
+    for (let i = rd.alnStart; i <= rd.alnEnd; i++) {
+      const c = rd.coord[i];
+      if (c !== NO_COORD) {
+        if (c < readMin) readMin = c;
+        if (c > readMax) readMax = c;
+      }
+    }
+    if (!Number.isFinite(readMin) || !Number.isFinite(readMax)) continue;
+
+    const localIndels = sortedIndels.filter(
+      (h) => indelEndPos(h) >= readMin - 20 && h.pos <= readMax + 20
+    );
+    if (localIndels.length === 0) continue;
+
+    let winStartIdx = 0;
+    let winEndIdx = refSeq.length;
+    if (refSeq.length > WINDOW_MIN_SUBJECT) {
+      const pad = Math.max(250, rd.p1.length);
+      winStartIdx = Math.max(0, readMin - refStart - pad);
+      winEndIdx = Math.min(refSeq.length, readMax - refStart + 1 + pad);
+    }
+    const sliceStartCoord = refStart + winStartIdx;
+    const sliceEndCoord = refStart + winEndIdx - 1;
+    const refSlice = refSeq.slice(winStartIdx, winEndIdx);
+
+    const fittingIndels = localIndels.filter(
+      (h) => h.pos >= sliceStartCoord && indelEndPos(h) <= sliceEndCoord
+    );
+    if (fittingIndels.length === 0) continue;
+
+    const hitRef = smithWatermanLocal(rd.p1, refSlice, 0);
+
+    interface PassingCand {
+      h: IndelHaplotype;
+      delta: number;
+      hit: LocalAlignHit;
+      altToRef: Int32Array;
+    }
+    const passing: PassingCand[] = [];
+
+    for (const h of fittingIndels) {
+      const { altSeq, altToRef } = buildAltSliceWithMap(refSlice, sliceStartCoord, [h]);
+      const hit = smithWatermanLocal(rd.p1, altSeq, 0);
+      const delta = hit.score - hitRef.score;
+      if (delta >= minScoreDelta && hit.alnEnd >= hit.alnStart) {
+        passing.push({ h, delta, hit, altToRef });
+      }
+    }
+    if (passing.length === 0) continue;
+
+    // Resolve competing alleles at the same locus (< 10 bp apart), keeping highest score delta per locus
+    const nonOverlapping: PassingCand[] = [];
+    for (const cand of passing) {
+      const last = nonOverlapping[nonOverlapping.length - 1];
+      if (last && cand.h.pos <= indelEndPos(last.h) + 10) {
+        if (cand.delta > last.delta) {
+          nonOverlapping[nonOverlapping.length - 1] = cand;
+        }
+      } else {
+        nonOverlapping.push(cand);
+      }
+    }
+
+    let chosenHit = nonOverlapping[0].hit;
+    let chosenMap = nonOverlapping[0].altToRef;
+    for (let k = 1; k < nonOverlapping.length; k++) {
+      if (nonOverlapping[k].hit.score > chosenHit.score) {
+        chosenHit = nonOverlapping[k].hit;
+        chosenMap = nonOverlapping[k].altToRef;
+      }
+    }
+
+    if (nonOverlapping.length >= 2) {
+      const comb = buildAltSliceWithMap(
+        refSlice,
+        sliceStartCoord,
+        nonOverlapping.map((c) => c.h)
+      );
+      const combHit = smithWatermanLocal(rd.p1, comb.altSeq, 0);
+      if (combHit.score >= chosenHit.score && combHit.alnEnd >= combHit.alnStart) {
+        chosenHit = combHit;
+        chosenMap = comb.altToRef;
+      }
+    }
+
+    const m = rd.p1.length;
+    const coord = new Int32Array(m).fill(NO_COORD);
+    let firstMapped = -1;
+    let lastMapped = -1;
+
+    for (let k = chosenHit.alnStart; k <= chosenHit.alnEnd; k++) {
+      const aIdx = chosenHit.map[k];
+      const mapped = aIdx === NO_COORD ? NO_COORD : chosenMap[aIdx];
+      coord[k] = mapped;
+      if (mapped !== NO_COORD) {
+        if (firstMapped === -1) firstMapped = k;
+        lastMapped = k;
+      }
+    }
+    if (firstMapped === -1 || lastMapped === -1) continue;
+
+    // Extrapolate leading/trailing unaligned overhangs in 1-based reference space
+    for (let k = chosenHit.alnStart - 1, c = coord[firstMapped] - 1; k >= 0; k--, c--) {
+      coord[k] = c;
+    }
+    for (let k = chosenHit.alnEnd + 1, c = coord[lastMapped] + 1; k < m; k++, c++) {
+      coord[k] = c;
+    }
+
+    let differs =
+      chosenHit.alnStart !== rd.alnStart || chosenHit.alnEnd !== rd.alnEnd;
+    if (!differs) {
+      for (let k = 0; k < m; k++) {
+        if (coord[k] !== rd.coord[k]) {
+          differs = true;
+          break;
+        }
+      }
+    }
+
+    if (differs) {
+      newReads[sid] = {
+        ...rd,
+        coord,
+        ident: chosenHit.ident,
+        ncol: chosenHit.ncol,
+        alnStart: chosenHit.alnStart,
+        alnEnd: chosenHit.alnEnd,
+      };
+      changed.push(sid);
+    }
+  }
+
+  return changed.length > 0
+    ? { bundle: { ...bundle, reads: newReads }, changed }
+    : { bundle, changed: [] };
+}

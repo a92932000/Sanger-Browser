@@ -8,16 +8,14 @@ import {
   drawBaseCallLabel,
   resolveBaseCallPair,
 } from '../utils/baseCallDisplay';
-import { ExportConfig, ExportPopover, ToolbarPopover } from './ToolbarPopover';
-import { PdfVectorContext, SvgVectorContext } from '../utils/vectorCanvas';
+import {
+  ExportConfig,
+  ExportPopover,
+  exportFigureWithRenderer,
+  ToolbarPopover,
+} from './ToolbarPopover';
+import { VAR_DARK } from '../utils/canvasLayout';
 import { generateVcfContent } from '../utils/localDbAndVcf';
-
-const VAR_DARK: Record<VariantType, string> = {
-  SNP: '#C99A00',
-  DEL: '#C2185B',
-  INS: '#7E4BB5',
-  MIX: '#E07000',
-};
 
 interface SiteSpanInfo {
   site: any;
@@ -513,39 +511,15 @@ export const SitePanelsView: React.FC = () => {
     const customRowH = cfg.sameSize ? undefined : (cfg.heightCm / 2.54) * 96;
     const w = siteLayout.totalWidth;
     const h = siteLayout.topH + active.length * (customRowH || effRowH) + 10;
-    const link = document.createElement('a');
-
-    if (cfg.format === 'png') {
-      const offscreen = document.createElement('canvas');
-      const scaleFactor = cfg.dpi / 96;
-      offscreen.width = Math.round(w * scaleFactor);
-      offscreen.height = Math.round(h * scaleFactor);
-      const ctx = offscreen.getContext('2d');
-      if (!ctx) return;
-      ctx.scale(scaleFactor, scaleFactor);
-      drawScene(ctx, customRowH);
-      link.download = 'SangerBrowser_sites.png';
-      link.href = offscreen.toDataURL('image/png');
-      link.click();
-    } else if (cfg.format === 'svg') {
-      const svgCtx = new SvgVectorContext(w, h);
-      drawScene(svgCtx as any, customRowH);
-      const blob = new Blob([svgCtx.toSvgString()], {
-        type: 'image/svg+xml;charset=utf-8',
-      });
-      link.download = 'SangerBrowser_sites.svg';
-      link.href = URL.createObjectURL(blob);
-      link.click();
-    } else {
-      const pdfCtx = new PdfVectorContext(w, h);
-      drawScene(pdfCtx as any, customRowH);
-      const blob = new Blob([pdfCtx.toPdfBytes() as any], {
-        type: 'application/pdf',
-      });
-      link.download = 'SangerBrowser_sites.pdf';
-      link.href = URL.createObjectURL(blob);
-      link.click();
-    }
+    exportFigureWithRenderer(
+      cfg,
+      'SangerBrowser_sites',
+      () => ({ width: w, height: h }),
+      (vCtx, scaleFactor) => {
+        if (scaleFactor !== 1) vCtx.scale(scaleFactor, scaleFactor);
+        drawScene(vCtx as any, customRowH);
+      }
+    );
   };
 
   const handleExportVcf = () => {

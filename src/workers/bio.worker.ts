@@ -1,6 +1,14 @@
 import { parseTraceBuffer as parseAb1Buffer } from '../core/traceFile';
-import { alignAllReads, parseFastaReference } from '../core/aligner';
-import { callVariants, estimatePloidyForRead } from '../core/variantCaller';
+import {
+  alignAllReads,
+  parseFastaReference,
+  refineIndelAlignments,
+} from '../core/aligner';
+import {
+  callVariants,
+  collectIndelHaplotypes,
+  estimatePloidyForRead,
+} from '../core/variantCaller';
 import { Ab1Core, AlignmentBundle, AnalysisSettings, SampleMeta } from '../types/sanger';
 
 export type WorkerRequest =
@@ -69,9 +77,19 @@ function runAlignAndCall(
   errors: string[]
 ) {
   const refParsed = fastaText ? parseFastaReference(fastaText) : null;
-  const alignment = alignAllReads(cachedCores, refParsed, (done, total) => {
+  let alignment = alignAllReads(cachedCores, refParsed, (done, total) => {
     self.postMessage({ type: 'PROGRESS', sessionId, requestId, stage, done, total });
   });
+
+  let variantResult = callVariants(alignment, samplesMeta, settings);
+  const indels = collectIndelHaplotypes(variantResult, alignment);
+  if (alignment.hasRef && indels.length > 0) {
+    const refined = refineIndelAlignments(alignment, indels);
+    if (refined.changed.length > 0) {
+      alignment = refined.bundle;
+      variantResult = callVariants(alignment, samplesMeta, settings);
+    }
+  }
   cachedAlignment = alignment;
 
   const expectedPloidy = samplesMeta[0]?.ploidy;
@@ -79,8 +97,6 @@ function runAlignAndCall(
     .filter((s) => s.ctl)
     .map((s) => alignment.reads[s.id])
     .filter((rd) => rd && rd.ok);
-
-  const variantResult = callVariants(alignment, samplesMeta, settings);
   const readMasks: Record<string, Uint8Array> = {};
   for (const [id, rd] of Object.entries(alignment.reads)) {
     const colMask = variantResult.keepMask?.[id];

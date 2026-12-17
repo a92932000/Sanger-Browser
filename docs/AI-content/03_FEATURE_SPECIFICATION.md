@@ -31,6 +31,9 @@
   - For subjects $> 4000\text{ bp}$, seeds 11-mers (step 3) into `2000 bp` bins to narrow the alignment window before running Gotoh affine-gap Smith-Waterman (`MATCH=2`, `MISMATCH=-3`, `GAP_OPEN=-8`, `GAP_EXT=-3`).
   - Evaluates both forward and reverse-complement orientations; requires `ncol >= 35` and `ident >= 0.72`.
   - Extrapolates collinear overhangs outside `[alnStart, alnEnd]` for display continuity while excluding extrapolated bases from variant calling.
+- **Two-Pass Alternate-Haplotype `DEL` & `INS` Left-Alignment (`leftAlignDeletion`, `leftAlignInsertion`, `refineIndelAlignments`)**:
+  - In reference-guided mode (`hasRef === true`), after pass-1 `callVariants`, `collectIndelHaplotypes()` normalizes detected `DEL` and `INS` alleles to their leftmost reference coordinates (`bcftools norm` convention).
+  - `refineIndelAlignments()` re-evaluates each oriented read against both the wild-type reference slice and left-aligned alternate haplotype slices (with `altToRef` coordinate mapping and support for multiple non-overlapping indels), adopting the alternate alignment when `score(ALT) - score(REF) >= minScoreDelta` (default `0`). When any read updates, pass-2 `callVariants()` refreshes variant sites, frameshift breakpoints, `keepMask`, and VCF coordinates so Chromatogram, Site Panels, Heatmap, and VCF agree.
 - **Anchor-Free Consensus Mode**:
   - Selects the highest-scoring read (`validBases * s1med`) as the initial anchor and iteratively aligns remaining reads, extending the consensus array left/right and rebasing coordinates so the leftmost column starts at `1`.
 
@@ -45,7 +48,7 @@
   2. **Unstable Start/End Masking**: Requires 10-bp sliding windows with $\ge 80\%$ major-base agreement and clean low-noise runs (`cleanRuns`).
   3. **Partial Indel Detection (`detectPartialIndels`)**: Scans 24-bp windows across shifts $k \in [-10, 10] \setminus \{0\}$ to detect secondary frameshifted traces (`bestPf >= 0.8`, `bestPf - secondPf >= 0.3`), normalizes bidirectional events (`normalizeEvents`, including 1-bp deletions `c - prev >= 2`), and masks downstream scrambled bases.
   4. **Noisy Tail Masking**: Trims broad overlapping secondary peaks at read 3' ends.
-  5. **Allele Ratio, Site Classification & `keepMask` Export**: Computes `ALT / (REF + ALT) * 100` using control samples (`ctl`) to pick the primary non-REF channel, classifies sites as `SNP`, `DEL`, `INS`, or `MIX`, and outputs per-sample `keepMask` arrays.
+  5. **Allele Ratio, Evidence-Prioritized `ALT` Selection & `keepMask` Export**: Prioritizes non-`REF` channels backed by actual above-cutoff or primary-call variant evidence in any active sample (falling back to `CTRL`/all-sample signal sums only on background columns, with per-sample `sampleAlt` override on triallelic sites) so de novo mutations when `CTRL` is homozygous `REF` (e.g., `chr03:1203053` `C>A` in `TC9_SNV`) are reliably called; computes `ALT / (REF + ALT) * 100`, classifies sites as `SNP`, `DEL`, `INS`, or `MIX`, and outputs per-sample `keepMask` arrays.
 
 ## 5. Visualization & Export Tools
 - **Overview Bar (`OverviewBar.tsx`)**:
@@ -54,9 +57,10 @@
   - Highlights every CTRL-divergent locus or frameshift interval inside non-CTRL read bars with a single uniform high-contrast deep-red (`#DC2626`) marker.
 - **Chromatogram, Site Panels & Heatmap Views (`ChromatogramCanvas.tsx`, `SitePanelsView.tsx`, `HeatmapView.tsx`)**:
   - `ChromatogramCanvas` renders variant highlights, non-overlapping INDEL tags (`hdrH = 96`), coordinate axis, Reference/Consensus row, `Found` primer hit lane, frameshift region shading, 4-color trace curves, clean deletion gap connectors (`±0.62 bp`), and base letters (italicized for insertions).
-  - **Shared Base Letters (`Hetero` Default)**: `ChromatogramCanvas` and `SitePanelsView` share `useDisplayStore.letterMode` (defaulting to `'mirror'` / `Hetero REF/ALT`) with uniform trace height across modes.
+  - **Shared Base Letters (`Hetero` Default)**: `ChromatogramCanvas`, `SitePanelsView`, and `HeatmapView` (`Base calls` mode) share `useDisplayStore.letterMode` (defaulting to `'mirror'` / `Hetero REF/ALT`), rendering heterozygous calls (`C/A`) and preserving them under `Differences only` with uniform trace height across modes.
   - **Shared Variant Filter, Count Badges & Sticky Site Labels**: `SitePanelsView` and `HeatmapView` share `useDisplayStore.hmFilter`, display a top-row `Display variants: X / Y` badge, and `SitePanelsView` defaults to showing all variant sites (`stMax = 0`) with a `position: sticky; left: 0` sample label canvas for horizontal scrolling (while keeping full single-canvas vector/raster export unchanged).
   - **Auto-Resolution**: Initializes `span` from container width using `targetBaseWidthPx = 18` px/bp.
+  - **Unified Palette Typing & Resilient Figure Export**: `VAR_DARK` in `canvasLayout.ts` is strictly typed as `Record<VariantType, string>` (`SNP`, `DEL`, `INS`, `MIX`) and shared across `ChromatogramCanvas`, `SitePanelsView`, and `OverviewBar`. `ChromatogramCanvas`, `SitePanelsView`, and `HeatmapView` all export PNG/SVG/PDF via `exportFigureWithRenderer()`, which wraps vector/raster rendering in `try/catch` with `showToast()` error reporting while `SvgVectorContext` enforces null-safe colour fallbacks.
   - Screen-only red triangle overlay marks `center` position (`layout.hdrH - 29`); hover tooltip displays sample name, coordinate, called base, Phred Q, and raw/percentage `A/C/G/T` intensities.
 - **Samples & Setting Tabs (`SamplesTabView.tsx`, `SettingTabView.tsx`)**:
   - `SamplesTabView.tsx` includes a warning banner when no `CTRL` sample is checked, **Data Source Management**, auto-applying `Order` selector, `Rename` tools, and `Ploidy` actions (**`Ploidy Statistics`** cohort-wide summary + per-site LOO/LOH/Swap/Outlier review modal with manual SNP toggling & chromatogram jump links, and **`Apply Est. to All`**).

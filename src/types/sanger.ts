@@ -33,14 +33,6 @@ export const VAR_COL: Record<VariantType, string> = {
   MIX: '#FFC38A',
 };
 
-export const VAR_DARK: Record<string, string> = {
-  SNP: '#C99A00',
-  DEL: '#C2185B',
-  INS: '#7E4BB5',
-  MIX: '#E07000',
-  multi: '#3A7FC8',
-};
-
 export interface Ab1Core {
   id: string;
   fileName: string;
