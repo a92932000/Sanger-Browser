@@ -1,10 +1,10 @@
 # 04 — Development Status
 
-## 1. Completed & Production-Ready Modules (v1.0.9)
+## 1. Completed & Production-Ready Modules (v1.0.10)
 - **Core Bioinformatics Engine (`src/core/*`)**:
-  - `abifParser.ts`, `scfParser.ts`, `traceFile.ts`: Complete binary parsing, dye mapping, quality extraction, and local-maxima own-peak signal extraction.
-  - `aligner.ts`: Complete Gotoh affine-gap Smith-Waterman aligner with 11-mer windowing for references, FASTA genomic coordinate parsing, and iterative anchor-free consensus assembly.
-  - `variantCaller.ts`: Complete 5-stage masking, ploidy estimator (`2x`–`6x`), bidirectional partial frameshift indel detection/normalization, and consecutive deletion grouping.
+  - `abifParser.ts`, `scfParser.ts`, `traceFile.ts`: Complete binary parsing with bounds validation, unsigned 16-bit `PLOC` support, shared `monotonizePeakPos`, dye mapping, quality extraction, and local-maxima own-peak signal extraction.
+  - `aligner.ts`: Complete Gotoh affine-gap Smith-Waterman aligner with empty-read guard, 11-mer windowing for references, multi-FASTA genomic coordinate parsing, and iterative anchor-free consensus assembly.
+  - `variantCaller.ts`: Complete 5-stage masking with `keepMask` export, 1-bp deletion normalization fix, multi-control calibrated ploidy & mitotic recombination estimator (`2x`–`6x`, preserving LOH, `1:2 → 2:1` allele swaps via directed dye-odds projection, nested-ploidy exclusive ratio gating, BIC penalty, and Leave-One-Out outlier diagnostics), and consecutive deletion grouping.
 - **State, Worker & Notification Bus (`src/store/*`, `src/workers/bio.worker.ts`, `src/utils/toast.ts`)**:
   - Dual-store separation (`analysisStore` vs `displayStore`, including persistent `letterMode` and `targetBaseWidthPx`), stateful worker core/alignment caching, delta-append ingestion, `(sessionId, requestId)` stale-response cancellation, and non-blocking `ToastContainer`.
 - **Workspace, Project & Bookmark System (`WorkspaceHome.tsx`, `WorkspacePanel.tsx`, `CreateBookmarkModal.tsx`, `ViewAllWorkspaceItemsModal.tsx`, `projectStorage.ts`, `bookmarkStorage.ts`)**:
@@ -19,7 +19,13 @@
 
 ## 2. Build & Verification Status
 - TypeScript (`tsc`) and Vite production bundle (`vite build`) pass with zero errors across all modules.
-- Deployed to `/var/www/html/sanger-browser` and tagged `v1.0.9` on `origin/main`.
+- Automated Vitest suite passes **44/44 tests** (`tests/core.test.ts` 23/23, `tests/ploidy.test.ts` 15/15, and `tests/realdata.test.ts` 6/6 against golden & somatic variant datasets).
+- Version bumped to `v1.0.10` ready for upstream push.
+
+## Release v1.0.10 Milestone (Completed)
+- **Multi-Control Ploidy, LOH & Mitotic Recombination Engine**: Upgraded `diagnosePloidyForRead` / `estimatePloidyForRead` with `keepMask` INDEL filtering, multi-control empirical calibration, LOH preservation, directed dye-odds projection for copy-neutral Mitotic Recombination (`MR`), nested-ploidy exclusive ratio gating (`2x ⊂ 4x`, `2x/3x ⊂ 6x`), Leave-One-Out (`LOO`) stability/outlier diagnostics, and an all-English cohort-wide **Ploidy Statistics & SNP Site Review** modal.
+- **Multi-FASTA & Explicit CTRL Workflow**: Loaded and merged all region/folder FASTA references across Database and Folder modes, removed implicit first-sample CTRL defaulting, added Database dataset CTRL selection in `StartupWizardModal`, and added a missing-CTRL reminder banner plus live CTRL-change ploidy recomputation in `SamplesTabView`.
+- **Cross-Tab UI Synchronization & Core Hardening**: Shared `letterMode` (default `Hetero`) between `Chromatogram` and `Site Panels`, shared `hmFilter` between `Site Panels` and `Heatmap` with top-row `Display variants: X / Y` badges, defaulted `Site Panels` to show all sites with a sticky left sample-label canvas, added `ResizeObserver` to `OverviewBar`, unified IndexedDB `db.close()` lifecycle (`idbHelper.ts`), deduplicated worker/canvas helpers, and fixed 1-bp deletion normalization, ABIF `Uint16` `PLOC` bounds, and 1-based VCF deletion clamping.
 
 ## Release v1.0.9 Milestone (Completed)
 - **4-Step Setup Wizard**: Added drag-and-drop `.ab1`/`.scf`/folder/multi-FASTA staging with `Staged files` reordering, mandatory ploidy step, and CTRL verification.

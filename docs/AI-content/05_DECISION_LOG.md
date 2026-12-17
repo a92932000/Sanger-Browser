@@ -59,3 +59,15 @@
 ## DL-15: Mandatory Ploidy & CTRL Verification in 4-Step Setup Wizard
 - **Decision**: Split onboarding into 4 explicit steps (Source -> Data Staging -> Ploidy -> Confirm with CTRL warning/selection) with drag-and-drop support for files, folders, and multiple FASTAs.
 - **Rationale**: Ensures polyploid allele-fraction thresholds (`mafMode = 'auto'`) and control-allele orientation (`ctl`) are accurately configured before running variant calling.
+
+## DL-16: Multi-Control Calibration, LOH Preservation & Directed Dye-Odds Mitotic Recombination Model
+- **Decision**: Run ploidy estimation *after* `callVariants()` using per-sample `keepMask` (excluding INDEL frameshift and noisy tail regions), anchor on WT Control heterozygous SNPs using directed minor-allele fractions $f = \frac{S(A_{\text{min}})}{S(A_{\text{maj}}) + S(A_{\text{min}})} \in [0, 1]$ with closed-form dye-odds projection, preserve Loss-of-Heterozygosity (`LOH`) sites, evaluate copy-neutral Mitotic Recombination ($M = N_{\text{MR}}$), gate nested ploidies (`2x ⊂ 4x`, `2x/3x ⊂ 6x`) on $\ge 2$ sites and $\ge 25\%$ exclusive-ratio support, and compute exact Leave-One-Out (`LOO`) stability & outlier flags.
+- **Rationale**: Unfolded scalar MAF discarding homozygous sites misclassified `3x` controls with single `1/6` artifacts as `6x`, lost statistical power on `3x → 2x` deletions exhibiting LOH, and failed to recognize `3x` mitotic recombination samples containing simultaneous copy-neutral LOH and `1:2 → 2:1` major/minor allele swaps under dye bias.
+
+## DL-17: Explicit CTRL Sample Selection Without Implicit First-Sample Defaulting
+- **Decision**: Default `ctl` to `false` across all ingestion modes unless explicitly checked by the user in `StartupWizardModal` (including a dedicated CTRL selection list for Database datasets) or `SamplesTabView` (which displays a non-blocking reminder banner when no CTRL is checked and recomputes ploidy estimates immediately whenever `ctl` changes).
+- **Rationale**: Alphabetically first `.ab1` files in lab folders or database datasets are frequently mutant lines rather than wild-type controls; implicit first-sample CTRL assignment silently inverted REF/ALT polarity and control-calibrated ploidy baselines.
+
+## DL-18: Sticky Left Sample-Label Overlay Canvas in `SitePanelsView`
+- **Decision**: Render a synchronized `position: sticky; left: 0` `labelCanvasRef` of width `labelW` inside a flex container alongside the full `SitePanelsView` canvas while defaulting `stMax` to `0` (all sites).
+- **Rationale**: Keeps sample names continuously visible when horizontally scrolling across dozens of variant panels on screen without altering the single-context `VectorDrawContext` layout used for PNG/SVG/PDF figure export.

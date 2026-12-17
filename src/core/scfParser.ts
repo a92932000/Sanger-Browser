@@ -1,5 +1,5 @@
 import { Ab1Core, BaseChar } from '../types/sanger';
-import { computeOwnPeakSignal, medianOfArray } from './abifParser';
+import { computeOwnPeakSignal, medianOfArray, monotonizePeakPos } from './abifParser';
 
 /**
  * Staden SCF reader (versions 2.xx and 3.xx).
@@ -30,6 +30,7 @@ export function parseScfBuffer(buffer: ArrayBuffer, id: string, fileName: string
   if (nBases < 20) throw new Error(`Too few base calls (${nBases})`);
   if (nSamples < 1) throw new Error('SCF has no trace samples');
 
+  if (samplesOff < 128 || basesOff < 128) throw new Error(`Invalid SCF offsets in ${fileName}`);
   const need = samplesOff + nSamples * 4 * sampleSize;
   if (need > buffer.byteLength) throw new Error('Truncated SCF file (trace data)');
 
@@ -92,13 +93,7 @@ export function parseScfBuffer(buffer: ArrayBuffer, id: string, fileName: string
     }
   }
 
-  const peakPos = new Float64Array(nBases);
-  let runningMax = -Infinity;
-  for (let i = 0; i < nBases; i++) {
-    const val = Number.isFinite(rawPk[i]) ? rawPk[i] : runningMax;
-    if (val > runningMax) runningMax = val;
-    peakPos[i] = runningMax + (i + 1) * 1e-6;
-  }
+  const peakPos = monotonizePeakPos(rawPk, nBases);
 
   const trace = { A: chans[0], C: chans[1], G: chans[2], T: chans[3] };
   const sig = computeOwnPeakSignal(trace, peakPos);

@@ -144,6 +144,7 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
   // Step 2: Database lazy-loaded state
   const [dbSearch, setDbSearch] = useState<string>('');
   const [selectedDsId, setSelectedDsId] = useState<string>('');
+  const [dbStagedFiles, setDbStagedFiles] = useState<{ name: string; file: File; ctl: boolean }[]>([]);
 
   const [busyMsg, setBusyMsg] = useState<string>('');
   const [errMsg, setErrMsg] = useState<string>('');
@@ -152,6 +153,27 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const dbFallbackInputRef = useRef<HTMLInputElement | null>(null);
   const refInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const ds = dbDatasets.find((d) => d.id === selectedDsId);
+    if (!ds) {
+      setDbStagedFiles([]);
+      return;
+    }
+    ds.getAb1Files()
+      .then((files) => {
+        if (!cancelled) {
+          setDbStagedFiles(files.map((f) => ({ name: f.name, file: f, ctl: false })));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDbStagedFiles([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dbDatasets, selectedDsId]);
 
   const filteredDatasets = useMemo(() => {
     const q = dbSearch.trim().toLowerCase();
@@ -488,17 +510,30 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
         setActiveDatasetId(selectedDataset.id, label);
         onProjectNameChange?.(finalProjectName);
 
-        const [ab1Files, dsRefFile] = await Promise.all([
-          selectedDataset.getAb1Files(),
-          selectedDataset.getRefFile(),
-        ]);
+        const ab1Files = dbStagedFiles.map((s) => s.file);
+        const ctlFlags = dbStagedFiles.map((s) => s.ctl);
 
         let overrideRef = await buildMergedOverrideRef();
-        if (!overrideRef && dsRefFile) {
-          overrideRef = { text: await dsRefFile.text(), name: dsRefFile.name };
+        if (!overrideRef) {
+          const dsRefFiles = selectedDataset.getRefFiles
+            ? await selectedDataset.getRefFiles()
+            : await selectedDataset.getRefFile().then((f) => (f ? [f] : []));
+          if (dsRefFiles.length > 0) {
+            const parts: string[] = [];
+            for (const f of dsRefFiles) {
+              const txt = (await f.text()).trim();
+              if (txt) parts.push(txt.startsWith('>') ? txt : `>${f.name}\n${txt}`);
+            }
+            if (parts.length > 0) {
+              overrideRef = {
+                text: parts.join('\n'),
+                name: dsRefFiles.length === 1 ? dsRefFiles[0].name : `${dsRefFiles[0].name} (+${dsRefFiles.length - 1})`,
+              };
+            }
+          }
         }
 
-        await dispatchAb1FilesToStore(ab1Files, overrideRef, { append: false });
+        await dispatchAb1FilesToStore(ab1Files, overrideRef, { append: false, ctlFlags });
         setStagedRefFiles([]);
         useDisplayStore.getState().setActiveTab('chromatogram');
         onClose();
@@ -512,12 +547,14 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
 
   const stagedCtlCount = stagedFiles.filter((s) => s.ctl).length;
   const localNeedsCtl = stagedFiles.length >= 2 && stagedCtlCount === 0;
+  const dbCtlCount = dbStagedFiles.filter((s) => s.ctl).length;
+  const dbNeedsCtl = dbStagedFiles.length >= 2 && dbCtlCount === 0;
 
   const canProceedStep1 = selectedPloidy !== null;
   const canProceedStep2 =
     chosenSource === 'local'
       ? stagedFiles.length > 0 && !localNeedsCtl
-      : selectedDataset !== null;
+      : selectedDataset !== null && dbStagedFiles.length > 0 && !dbNeedsCtl;
 
   return (
     <div
@@ -1150,6 +1187,67 @@ export const StartupWizardModal: React.FC<StartupWizardModalProps> = ({
                   })
                 )}
               </div>
+
+              {selectedDataset && dbStagedFiles.length > 0 && (
+                <div
+                  style={{
+                    border: '1px solid #CBD5E1',
+                    borderRadius: 6,
+                    padding: '8px 10px',
+                    background: '#FFFFFF',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: 6,
+                      fontSize: 12,
+                    }}
+                  >
+                    <strong style={{ color: '#0F172A' }}>
+                      Select CTRL sample(s) ({dbStagedFiles.length} files, CTRL: {dbCtlCount})
+                    </strong>
+                    {dbNeedsCtl && (
+                      <span style={{ color: '#DC2626', fontWeight: 600 }}>
+                        Please select at least one CTRL sample
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ maxHeight: 130, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {dbStagedFiles.map((sf, idx) => (
+                      <label
+                        key={sf.name + idx}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          padding: '4px 8px',
+                          borderRadius: 4,
+                          background: sf.ctl ? '#EFF6FF' : '#F8FAFC',
+                          fontSize: 12,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={sf.ctl}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setDbStagedFiles((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, ctl: checked } : item))
+                            );
+                          }}
+                        />
+                        <span style={{ fontWeight: sf.ctl ? 600 : 400, color: '#0F172A' }}>
+                          {sf.name}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
                 <button type="button" className="btn-secondary" onClick={() => setStep(1)}>

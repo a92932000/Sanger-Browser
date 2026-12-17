@@ -1,4 +1,5 @@
 import { AnalysisSettings, SampleMeta, SourceMode } from '../types/sanger';
+import { openIdb } from './idbHelper';
 
 const DB_NAME = 'sanger_browser_session_v1';
 const STORE_NAME = 'session_state';
@@ -34,37 +35,34 @@ export interface PersistedSessionRecord {
   localDirHandle?: FileSystemDirectoryHandle | null;
 }
 
-function openSessionDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains(STORE_NAME)) {
-        req.result.createObjectStore(STORE_NAME);
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => resolve(null);
-  });
-}
-
-export async function saveSessionToIndexedDb(record: PersistedSessionRecord): Promise<void> {
-  const db = await openSessionDb();
-  if (!db) return;
+export async function saveSessionToIndexedDb(record: PersistedSessionRecord): Promise<boolean> {
+  const db = await openIdb(DB_NAME, STORE_NAME);
+  if (!db) return false;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).put(record, SESSION_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve(false);
+      };
     } catch {
-      resolve();
+      db.close();
+      resolve(false);
     }
   });
 }
 
 export async function loadSessionFromIndexedDb(): Promise<PersistedSessionRecord | null> {
-  const db = await openSessionDb();
+  const db = await openIdb(DB_NAME, STORE_NAME);
   if (!db) return null;
   return new Promise((resolve) => {
     try {
@@ -79,7 +77,7 @@ export async function loadSessionFromIndexedDb(): Promise<PersistedSessionRecord
 }
 
 export async function clearSessionFromIndexedDb(): Promise<void> {
-  const db = await openSessionDb();
+  const db = await openIdb(DB_NAME, STORE_NAME);
   if (!db) return;
   return new Promise((resolve) => {
     try {

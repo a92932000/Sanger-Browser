@@ -10,7 +10,7 @@ import {
   SourceMode,
   VariantResult,
 } from '../types/sanger';
-import { callVariants } from '../core/variantCaller';
+import { callVariants, diagnosePloidyForRead } from '../core/variantCaller';
 import { revCompSeq } from '../core/aligner';
 
 function computeStableSeqHash(seq: string): string {
@@ -83,6 +83,8 @@ interface AnalysisState {
 
   // 3. Analysis State
   settings: AnalysisSettings;
+  ploidyIncludedCoords: number[] | null;
+  setPloidyIncludedCoords: (coords: number[] | null) => void;
   variantResult: VariantResult | null;
   primerHits: PrimerHit[];
   isProcessing: boolean;
@@ -210,6 +212,48 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     minFrac: 0.1,
     detectIndel: true,
   },
+  ploidyIncludedCoords: null,
+  setPloidyIncludedCoords: (coords) =>
+    set((state) => {
+      if (!state.alignment) return { ploidyIncludedCoords: coords };
+      const controlReads = state.samples
+        .filter((s) => s.ctl)
+        .map((s) => state.alignment!.reads[s.id])
+        .filter((rd) => rd && rd.ok);
+      const expectedPloidy = state.globalPloidy ?? state.samples[0]?.ploidy ?? 3;
+      const readMasks: Record<string, Uint8Array> = {};
+      if (state.variantResult) {
+        for (const s of state.samples) {
+          const rd = state.alignment!.reads[s.id];
+          const colMask = state.variantResult.keepMask?.[s.id];
+          if (rd && rd.ok && colMask) {
+            const rm = new Uint8Array(rd.p1.length);
+            for (let i = 0; i < rd.coord.length; i++) {
+              const c = rd.coord[i];
+              if (c >= state.variantResult.cmin && c <= state.variantResult.cmax) {
+                rm[i] = colMask[c - state.variantResult.cmin];
+              }
+            }
+            readMasks[s.id] = rm;
+          }
+        }
+      }
+      const nextSamples = state.samples.map((s) => {
+        const rd = state.alignment!.reads[s.id];
+        if (!rd || !rd.ok) return s;
+        const diag = diagnosePloidyForRead(rd, {
+          t5: state.settings.trim5,
+          t3: state.settings.trim3,
+          expectedPloidy,
+          cleanMask: readMasks[s.id],
+          controlReads,
+          controlMasks: readMasks,
+          includedCoords: coords,
+        });
+        return { ...s, ploidyEst: diag.estimatedPloidy };
+      });
+      return { ploidyIncludedCoords: coords, samples: nextSamples };
+    }),
   variantResult: null,
   primerHits: [],
   isProcessing: false,
@@ -390,32 +434,79 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
 
   updateSampleBio: (id, partial) =>
     set((state) => {
-      const nextSamples = state.samples.map((s) => (s.id === id ? { ...s, ...partial } : s));
+      let nextSamples = state.samples.map((s) => (s.id === id ? { ...s, ...partial } : s));
       const variantResult = dispatchOrComputeVariants(
         state.alignment,
         nextSamples,
         state.settings,
         state.variantResult
       );
+      if (partial.ctl !== undefined && state.alignment) {
+        const controlReads = nextSamples
+          .filter((s) => s.ctl)
+          .map((s) => state.alignment!.reads[s.id])
+          .filter((rd) => rd && rd.ok);
+        const expectedPloidy = state.globalPloidy ?? nextSamples[0]?.ploidy ?? 3;
+        const vr = variantResult ?? state.variantResult;
+        const readMasks: Record<string, Uint8Array> = {};
+        if (vr) {
+          for (const s of nextSamples) {
+            const rd = state.alignment!.reads[s.id];
+            const colMask = vr.keepMask?.[s.id];
+            if (rd && rd.ok && colMask) {
+              const rm = new Uint8Array(rd.p1.length);
+              for (let i = 0; i < rd.coord.length; i++) {
+                const c = rd.coord[i];
+                if (c >= vr.cmin && c <= vr.cmax) {
+                  rm[i] = colMask[c - vr.cmin];
+                }
+              }
+              readMasks[s.id] = rm;
+            }
+          }
+        }
+        nextSamples = nextSamples.map((s) => {
+          const rd = state.alignment!.reads[s.id];
+          if (!rd || !rd.ok) return s;
+          const diag = diagnosePloidyForRead(rd, {
+            t5: state.settings.trim5,
+            t3: state.settings.trim3,
+            expectedPloidy,
+            cleanMask: readMasks[s.id],
+            controlReads,
+            controlMasks: readMasks,
+            includedCoords: state.ploidyIncludedCoords,
+          });
+          return { ...s, ploidyEst: diag.estimatedPloidy };
+        });
+      }
       return { samples: nextSamples, variantResult };
     }),
 
   hideSelectedSamples: () =>
     set((state) => {
       const nextSamples = state.samples.map((s) => (s.sel ? { ...s, use: false } : s));
-      const variantResult = state.alignment
-        ? callVariants(state.alignment, nextSamples, state.settings)
-        : null;
-      return { samples: nextSamples, variantResult };
+      if (!state.alignment) return { samples: nextSamples, variantResult: null };
+      const variantResult = dispatchOrComputeVariants(
+        state.alignment,
+        nextSamples,
+        state.settings,
+        state.variantResult
+      );
+      return variantResult ? { samples: nextSamples, variantResult } : { samples: nextSamples };
     }),
 
   showSelectedSamples: () =>
     set((state) => {
       const nextSamples = state.samples.map((s) => (s.sel ? { ...s, use: true } : s));
-      const variantResult = state.alignment
-        ? callVariants(state.alignment, nextSamples, state.settings)
-        : null;
-      return { samples: nextSamples, variantResult };
+      if (!state.alignment) return { samples: nextSamples, variantResult: null };
+      const variantResult = dispatchOrComputeVariants(
+        state.alignment,
+        nextSamples,
+        state.settings,
+        state.variantResult
+      );
+      return variantResult ? { samples: nextSamples, variantResult } : { samples: nextSamples };
     }),
 
   applyEstimatedPloidyAll: () =>
@@ -423,10 +514,14 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
       const nextSamples = state.samples.map((s) =>
         s.ploidyEst !== null ? { ...s, ploidy: s.ploidyEst } : s
       );
-      const variantResult = state.alignment
-        ? callVariants(state.alignment, nextSamples, state.settings)
-        : null;
-      return { samples: nextSamples, variantResult };
+      if (!state.alignment) return { samples: nextSamples, variantResult: null };
+      const variantResult = dispatchOrComputeVariants(
+        state.alignment,
+        nextSamples,
+        state.settings,
+        state.variantResult
+      );
+      return variantResult ? { samples: nextSamples, variantResult } : { samples: nextSamples };
     }),
 
   reorderSamples: (fromIndex, toIndex) =>

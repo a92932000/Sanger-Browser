@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { parseTraceBuffer } from '../src/core/traceFile';
 import { alignAllReads, parseFastaReference } from '../src/core/aligner';
-import { callVariants } from '../src/core/variantCaller';
+import { callVariants, diagnosePloidyForRead } from '../src/core/variantCaller';
 import { generateVcfContent } from '../src/utils/localDbAndVcf';
 
 const D = process.env.SANGER_TEST_DATA || path.join(__dirname, 'data');
@@ -82,5 +82,56 @@ describe.skipIf(!have)('real data (chr10 amplicons)', () => {
   it('Set B (13.3Mb): only the 6 real sites, no peak-shoulder false positives', () => {
     expect(call('chr10_2_13_3Mb.fasta', /13_3Mb_R\.ab1$/)).toEqual([
       '14386675:SNP','14386850:SNP','14386964:SNP','14387094:SNP','14387116:SNP','14387160:SNP']);
+  });
+});
+
+const haveTc8 = fs.existsSync(path.join(D, 'PC_FM_TC8'));
+describe.skipIf(!haveTc8)('real data ploidy & mitotic recombination (PC_FM_TC8)', () => {
+  it('identifies WT 3x, deletion 2x (TC4-1..3), and mitotic recombination 3x (TC8-1, TC8-3)', () => {
+    const dir = path.join(D, 'PC_FM_TC8');
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.ab1')).sort();
+    const cores: any = {};
+    for (const f of files) {
+      const b = fs.readFileSync(path.join(dir, f));
+      cores[f] = parseTraceBuffer(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer, f, f);
+    }
+    const ref = parseFastaReference(fs.readFileSync(path.join(dir, 'REF_PC_chr10.fasta'), 'utf8'));
+    const S = files.map((f) => ({ id: f, file: f, name: f, use: true, sel: false, ctl: f.includes('_PC_'), ploidy: 3, ploidyEst: null } as any));
+    const al = alignAllReads(cores, ref);
+    const vr = callVariants(al, S, settings);
+    const readMasks: Record<string, Uint8Array> = {};
+    for (const f of files) {
+      const rd = al.reads[f];
+      const cm = vr.keepMask?.[f];
+      if (rd && rd.ok && cm) {
+        const rm = new Uint8Array(rd.p1.length);
+        for (let i = 0; i < rd.coord.length; i++) {
+          const c = rd.coord[i];
+          if (c >= vr.cmin && c <= vr.cmax) rm[i] = cm[c - vr.cmin];
+        }
+        readMasks[f] = rm;
+      }
+    }
+    const ctlRd = al.reads['0.21_PC_chr10_0.21Mb_F.ab1'];
+    const diagOf = (f: string) =>
+      diagnosePloidyForRead(al.reads[f], {
+        expectedPloidy: 3,
+        cleanMask: readMasks[f],
+        controlReads: [ctlRd],
+        controlMasks: readMasks,
+      });
+
+    expect(diagOf('0.21_PC_chr10_0.21Mb_F.ab1').estimatedPloidy).toBe(3);
+    expect(diagOf('0.21_TC4-1_chr10_0.21Mb_F.ab1').estimatedPloidy).toBe(2);
+    expect(diagOf('0.21_TC4-2_chr10_0.21Mb_F.ab1').estimatedPloidy).toBe(2);
+    expect(diagOf('0.21_TC4-3_chr10_0.21Mb_F.ab1').estimatedPloidy).toBe(2);
+
+    const tc8_1 = diagOf('0.21_TC8-1_chr10_0.21Mb_F.ab1');
+    expect(tc8_1.estimatedPloidy).toBe(3);
+    expect(tc8_1.isMitoticRecomb).toBe(true);
+
+    const tc8_3 = diagOf('0.21_TC8-3_chr10_0.21Mb_F.ab1');
+    expect(tc8_3.estimatedPloidy).toBe(3);
+    expect(tc8_3.isMitoticRecomb).toBe(true);
   });
 });

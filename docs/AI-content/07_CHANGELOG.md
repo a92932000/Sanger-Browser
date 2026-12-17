@@ -1,5 +1,24 @@
 # 07 — Changelog
 
+## v1.0.10 (2026-12-17) — Multi-Control Ploidy/LOH/Mitotic Recombination Engine, Multi-FASTA Ingestion & Cross-Tab UI Unification
+- **Multi-Control Ploidy, LOH & Mitotic Recombination Inference (`variantCaller.ts`, `bio.worker.ts`, `analysisStore.ts`)**:
+  - Exported per-sample 5-stage `keepMask` from `callVariants()` and passed sample + control masks into `diagnosePloidyForRead` / `estimatePloidyForRead` so downstream INDEL frameshift regions are excluded from isolated SNP selection.
+  - Implemented **Multi-Control Calibration** ($\mu_{\text{ctl}}$ median, robust $\sigma_c$ from MAD, unstable WT site filtering) and preserved **Loss of Heterozygosity (`LOH`: Het in CTRL $\to$ Hom in sample)** sites as direct evidence for copy-loss ($M < N$) and mitotic recombination.
+  - Added **Directed Allele-Specific Dye-Odds Projection** in $[0, 1]$ and a copy-neutral **Mitotic Recombination (`MR`)** sub-model ($d' \in \{d_0 - 1, d_0, d_0 + 1\}$) to accurately call `3x` MR samples exhibiting simultaneous LOH and `1:2 → 2:1` major/minor allele swaps even under strong dye bias.
+  - Added **Nested-Ploidy Exclusive Ratio Gating** (`2x ⊂ 4x`, `2x/3x ⊂ 6x` requiring $\ge 2$ sites and $\ge 25\%$ exclusive ratio support), BIC complexity scaling, `MIN_ACCURACY = 0.60`, Stage-3 margin discrimination, and exact **Leave-One-Out (`LOO`)** stability & studentized outlier flagging.
+  - Recomputed all sample ploidy estimates automatically whenever `CTRL` assignments or manual SNP site selections (`ploidyIncludedCoords`) change.
+- **Cohort-Wide Ploidy Statistics & SNP Review Modal (`SamplesTabView.tsx`)**:
+  - Added an all-English **Ploidy Estimation Statistics & SNP Site Review** modal (accessible via the toolbar `Ploidy Statistics` button or any row's `Est.` link) featuring an all-samples summary table (`Set`, `Est.`, `MR` badge, `Conf.`, `LOO Stab.`, `SNPs / LOH / swap / out` badges, `2x`–`6x` Accuracy & Log-Likelihood) and per-site diagnostics with `Exclude Outliers`, `Reset to Auto`, manual site checkboxes, and one-click jump to `Chromatogram`.
+- **Multi-FASTA Reference Loading & Explicit CTRL Workflow (`localDbAndVcf.ts`, `App.tsx`, `StartupWizardModal.tsx`, `SamplesTabView.tsx`)**:
+  - Collected and merged all `.fa`/`.fasta`/`.fna` reference files (`getRefFiles` + `mergeFastaFiles`) in both 2/3-tier Database Mode and Folder Mode.
+  - Removed implicit first-sample `CTRL` defaulting; added interactive dataset `CTRL` selection in `StartupWizardModal` Database Mode and a missing-`CTRL` reminder banner in `SamplesTabView`.
+- **Cross-Tab UI Synchronization & Core Bug Fixes (`ChromatogramCanvas.tsx`, `SitePanelsView.tsx`, `HeatmapView.tsx`, `OverviewBar.tsx`, `abifParser.ts`, `scfParser.ts`, `aligner.ts`, `idbHelper.ts`, `canvasLayout.ts`, `styles.css`)**:
+  - Shared `letterMode` between `Chromatogram` and `Site Panels` with `'mirror'` (`Hetero`) as the default; shared `hmFilter` (`Filter variants`) between `Site Panels` and `Heatmap` with top-row `Display variants: X / Y` badges.
+  - Defaulted `Site Panels` to show all variant sites (`stMax = 0`) and added a horizontally aligned `position: sticky; left: 0` sample-label overlay canvas for scrolling wide matrices without altering PNG/SVG/PDF export output.
+  - Fixed 1-bp deletion normalization (`c - prev >= 2`) in `variantCaller.ts`, ABIF directory/tag bounds validation and unsigned `getUint16` `PLOC` reading in `abifParser.ts`, SCF offset bounds in `scfParser.ts`, empty-read guard in `aligner.ts`, and 1-based VCF deletion clamping (`Math.max(1, P - 1)`) in `localDbAndVcf.ts`.
+  - Offloaded `hideSelectedSamples`, `showSelectedSamples`, and `applyEstimatedPloidyAll` to the Web Worker, centralized IndexedDB connection closing via `idbHelper.ts`, deduplicated `bio.worker.ts` (`runAlignAndCall`) and canvas layout helpers (`canvasLayout.ts`), added `ResizeObserver` to `OverviewBar.tsx`, `Escape` dismissal to `ToolbarPopover.tsx`, and `.btn-secondary` / `.view-toolbar` / `.status-banner` tokens to `styles.css`.
+  - Added 15 unit tests in `tests/ploidy.test.ts` and `PC_FM_TC8` MR golden tests in `tests/realdata.test.ts` (44/44 total tests passing).
+
 ## v1.0.9 (2026-12-04) — 4-Step Setup Wizard, Overview Contrast & Chromatogram Display Persistence
 - **4-Step Setup Wizard (`StartupWizardModal.tsx`)**:
   - Upgraded onboarding to a 4-step workflow: **1. Source Selection** → **2. Data Selection & Drag-and-Drop Staging** (supporting `.ab1`/`.scf`, folders, and multi-FASTA drag-and-drop with `Staged files` list) → **3. Ploidy Configuration** (mandatory ploidy selection) → **4. Review & Confirm** (with CTRL sample check).

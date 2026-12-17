@@ -384,6 +384,16 @@ export function alignAllReads(
   const ids = Object.keys(cores);
   const total = ids.length;
   const reads: Record<string, AlignedRead> = {};
+  if (total === 0) {
+    return {
+      reads,
+      refId: null,
+      hasRef: Boolean(refFasta && refFasta.seq.length > 0),
+      chrom: refFasta?.chrom ?? null,
+      refSeq: refFasta?.seq ?? [],
+      refStart: refFasta?.start ?? 1,
+    };
+  }
   const failReason = 'No similar region found (different amplicon or low quality)';
 
   if (refFasta && refFasta.seq.length > 0) {

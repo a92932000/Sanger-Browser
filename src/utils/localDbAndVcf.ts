@@ -13,7 +13,25 @@ export interface DbRegionNode {
   regionName: string;
   refFileName: string | null;
   getRefFile: () => Promise<File | null>;
+  getRefFiles?: () => Promise<File[]>;
   datasets: DbDatasetNode[];
+}
+
+export async function mergeFastaFiles(
+  files: File[]
+): Promise<{ rawText: string; fileName: string } | null> {
+  const valid = files.filter((f) => f && f.size > 0);
+  if (valid.length === 0) return null;
+  const parts: string[] = [];
+  for (const f of valid) {
+    const txt = (await f.text()).trim();
+    if (!txt) continue;
+    parts.push(txt.startsWith('>') ? txt : `>${f.name}\n${txt}`);
+  }
+  if (parts.length === 0) return null;
+  const fileName =
+    valid.length === 1 ? valid[0].name : `${valid[0].name} (+${valid.length - 1})`;
+  return { rawText: parts.join('\n'), fileName };
 }
 
 export interface DbSpeciesNode {
@@ -43,18 +61,14 @@ export async function scanDirectoryHandleToDb(
     for await (const [regName, regHandle] of spHandle.entries()) {
       if (regHandle.kind !== 'directory' || regName.startsWith('.')) continue;
 
-      let chosenRefHandle: FileSystemFileHandle | null = null;
-      let chosenRefName: string | null = null;
+      const refHandles: { name: string; handle: FileSystemFileHandle }[] = [];
       const datasets: DbDatasetNode[] = [];
 
       for await (const [childName, childHandle] of regHandle.entries()) {
         if (childName.startsWith('.')) continue;
 
         if (childHandle.kind === 'file' && FASTA_RE.test(childName)) {
-          if (!chosenRefHandle || PREFERRED_REF_RE.test(childName)) {
-            chosenRefHandle = childHandle;
-            chosenRefName = childName;
-          }
+          refHandles.push({ name: childName, handle: childHandle });
         } else if (childHandle.kind === 'directory') {
           const ab1Handles: FileSystemFileHandle[] = [];
           const collectAb1 = async (dirH: any) => {
@@ -87,14 +101,25 @@ export async function scanDirectoryHandleToDb(
       }
 
       datasets.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-      if (datasets.length > 0 || chosenRefHandle) {
-        const refH = chosenRefHandle;
+      refHandles.sort((a, b) => {
+        const aPref = PREFERRED_REF_RE.test(a.name) ? 0 : 1;
+        const bPref = PREFERRED_REF_RE.test(b.name) ? 0 : 1;
+        if (aPref !== bPref) return aPref - bPref;
+        return a.name.localeCompare(b.name, undefined, { numeric: true });
+      });
+      if (datasets.length > 0 || refHandles.length > 0) {
+        const primaryRef = refHandles[0]?.handle ?? null;
+        const primaryName =
+          refHandles.length > 1
+            ? `${refHandles[0].name} (+${refHandles.length - 1})`
+            : refHandles[0]?.name ?? null;
         regions.push({
           id: `${spName}/${regName}`,
           speciesName: spName,
           regionName: regName,
-          refFileName: chosenRefName,
-          getRefFile: async () => (refH ? await refH.getFile() : null),
+          refFileName: primaryName,
+          getRefFile: async () => (primaryRef ? await primaryRef.getFile() : null),
+          getRefFiles: async () => Promise.all(refHandles.map((r) => r.handle.getFile())),
           datasets,
         });
       }
@@ -331,7 +356,7 @@ export function generateVcfContent(params: {
     for (const s of activeSamples) {
       if (vr.insMatrix[s.id]?.[idx] !== 1) continue;
       const rd = reads[s.id];
-      const at = Array.from(rd.coord).indexOf(P);
+      const at = rd.coord.indexOf(P);
       if (at < 0) continue;
       let seq = '';
       for (let i = at + 1; i < rd.coord.length && rd.coord[i] === NO_COORD; i++) {
@@ -353,7 +378,7 @@ export function generateVcfContent(params: {
     // ---- 2. REF / ALT strings over a common span
     const delAlleles = alleles.filter((a): a is Extract<VcfAllele, { kind: 'DEL' }> => a.kind === 'DEL');
     const maxDel = delAlleles.reduce((m, a) => Math.max(m, a.n), 0);
-    let S = delAlleles.length > 0 ? P - 1 : P; // deletions need the preceding anchor base
+    let S = delAlleles.length > 0 ? Math.max(1, P - 1) : P; // deletions need the preceding anchor base (clamp to 1-based VCF POS)
     const E = P + Math.max(maxDel, 1) - 1;
     let refStr = refSpan(S, E);
     let altStrs = alleles.map((a) => {
@@ -512,18 +537,14 @@ export async function scanAdaptiveDirectoryHandleToDb(
   for await (const [regName, regHandle] of (rootHandle as any).entries()) {
     if (regHandle.kind !== 'directory' || regName.startsWith('.')) continue;
 
-    let chosenRefHandle: FileSystemFileHandle | null = null;
-    let chosenRefName: string | null = null;
+    const refHandles: { name: string; handle: FileSystemFileHandle }[] = [];
     const datasets: DbDatasetNode[] = [];
 
     for await (const [childName, childHandle] of regHandle.entries()) {
       if (childName.startsWith('.')) continue;
 
       if (childHandle.kind === 'file' && FASTA_RE.test(childName)) {
-        if (!chosenRefHandle || PREFERRED_REF_RE.test(childName)) {
-          chosenRefHandle = childHandle;
-          chosenRefName = childName;
-        }
+        refHandles.push({ name: childName, handle: childHandle });
       } else if (childHandle.kind === 'directory') {
         const ab1Handles: FileSystemFileHandle[] = [];
         const collectAb1 = async (dirH: any) => {
@@ -556,14 +577,25 @@ export async function scanAdaptiveDirectoryHandleToDb(
     }
 
     datasets.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    if (datasets.length > 0 || chosenRefHandle) {
-      const refH = chosenRefHandle;
+    refHandles.sort((a, b) => {
+      const aPref = PREFERRED_REF_RE.test(a.name) ? 0 : 1;
+      const bPref = PREFERRED_REF_RE.test(b.name) ? 0 : 1;
+      if (aPref !== bPref) return aPref - bPref;
+      return a.name.localeCompare(b.name, undefined, { numeric: true });
+    });
+    if (datasets.length > 0 || refHandles.length > 0) {
+      const primaryRef = refHandles[0]?.handle ?? null;
+      const primaryName =
+        refHandles.length > 1
+          ? `${refHandles[0].name} (+${refHandles.length - 1})`
+          : refHandles[0]?.name ?? null;
       regions.push({
         id: `${rootHandle.name}/${regName}`,
         speciesName: rootHandle.name,
         regionName: regName,
-        refFileName: chosenRefName,
-        getRefFile: async () => (refH ? await refH.getFile() : null),
+        refFileName: primaryName,
+        getRefFile: async () => (primaryRef ? await primaryRef.getFile() : null),
+        getRefFiles: async () => Promise.all(refHandles.map((r) => r.handle.getFile())),
         datasets,
       });
     }

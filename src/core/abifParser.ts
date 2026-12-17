@@ -42,8 +42,15 @@ export function parseAbifBuffer(
     throw new Error(`Invalid ABIF header in ${fileName}`);
   }
 
+  const assertBounds = (offset: number, bytes: number, label: string) => {
+    if (offset < 0 || bytes < 0 || offset + bytes > buffer.byteLength) {
+      throw new Error(`Corrupted ABIF (${fileName}): ${label} out of bounds`);
+    }
+  };
+
   const numElements = view.getInt32(18, false);
   const dataOffset = view.getInt32(26, false);
+  assertBounds(dataOffset, numElements * 28, 'directory');
 
   const entries = new Map<string, DirEntry>();
   for (let i = 0; i < numElements; i++) {
@@ -60,6 +67,10 @@ export function parseAbifBuffer(
     const count = view.getInt32(offset + 12, false);
     const itemOffset =
       count * elementSize <= 4 ? offset + 20 : view.getInt32(offset + 20, false);
+
+    if (count > 0 && elementSize > 0) {
+      assertBounds(itemOffset, count * elementSize, `${tagName}_${tagNumber}`);
+    }
 
     entries.set(`${tagName}_${tagNumber}`, {
       tagName,
@@ -121,7 +132,7 @@ export function parseAbifBuffer(
 
   const rawPk = new Float64Array(plocEntry.numElements);
   for (let k = 0; k < plocEntry.numElements; k++) {
-    rawPk[k] = view.getInt16(plocEntry.dataOffset + k * 2, false);
+    rawPk[k] = view.getUint16(plocEntry.dataOffset + k * 2, false);
   }
 
   const pconEntry = entries.get(`PCON_${baseSet}`) || entries.get('PCON_1') || entries.get('PCON_2');
@@ -140,13 +151,7 @@ export function parseAbifBuffer(
   const qual = qualRaw && qualRaw.length >= n ? qualRaw.slice(0, n) : undefined;
   p2 = p2.length >= n ? p2.slice(0, n) : [...p2, ...Array(n - p2.length).fill('N')];
 
-  const peakPos = new Float64Array(n);
-  let runningMax = -Infinity;
-  for (let i = 0; i < n; i++) {
-    const val = Number.isFinite(rawPk[i]) ? rawPk[i] : runningMax;
-    if (val > runningMax) runningMax = val;
-    peakPos[i] = runningMax + (i + 1) * 1e-6;
-  }
+  const peakPos = monotonizePeakPos(rawPk, n);
 
   const sig = computeOwnPeakSignal(rawChannels, peakPos);
 
@@ -235,7 +240,17 @@ export function computeOwnPeakSignal(
       }
     }
   }
-
   return out;
+}
+
+export function monotonizePeakPos(rawPk: Float64Array, n: number): Float64Array {
+  const peakPos = new Float64Array(n);
+  let runningMax = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const val = Number.isFinite(rawPk[i]) ? rawPk[i] : runningMax;
+    if (val > runningMax) runningMax = val;
+    peakPos[i] = runningMax + (i + 1) * 1e-6;
+  }
+  return peakPos;
 }
 

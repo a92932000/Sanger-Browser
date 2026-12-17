@@ -1,29 +1,13 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAnalysisStore } from '../store/analysisStore';
 import { useDisplayStore } from '../store/displayStore';
 import { VAR_COL, VariantType, isMapped } from '../types/sanger';
 import { resolveBaseCallPair } from '../utils/baseCallDisplay';
-
-const VAR_DARK: Record<string, string> = {
-  SNP: '#C99A00',
-  DEL: '#C2185B',
-  INS: '#7E4BB5',
-  MIX: '#E07000',
-};
-
-const ANNOT_PAL = [
-  '#2B7BBA',
-  '#D9822B',
-  '#3C9D5A',
-  '#A4469A',
-  '#C0392B',
-  '#16A085',
-  '#7F8C8D',
-  '#B7950B',
-];
+import { ANNOT_PAL, VAR_DARK } from '../utils/canvasLayout';
 
 export const OverviewBar: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [resizeTick, setResizeTick] = useState(0);
   const alignment = useAnalysisStore((s) => s.alignment);
   const samples = useAnalysisStore((s) => s.samples);
   const variantResult = useAnalysisStore((s) => s.variantResult);
@@ -35,8 +19,19 @@ export const OverviewBar: React.FC = () => {
   const showAnnot = useDisplayStore((s) => s.showAnnot);
   const setViewport = useDisplayStore((s) => s.setViewport);
 
-  const active = samples.filter((s) => s.use && alignment?.reads[s.id]?.ok);
+  const active = useMemo(
+    () => samples.filter((s) => s.use && alignment?.reads[s.id]?.ok),
+    [samples, alignment]
+  );
   const hasAnnotLane = showAnnot && primerHits.length > 0;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setResizeTick((t) => t + 1));
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -345,7 +340,7 @@ export const OverviewBar: React.FC = () => {
     }
 
     ctx.restore();
-  }, [alignment, variantResult, settings, active, primerHits, showAnnot, center, span]);
+  }, [alignment, variantResult, settings, active, primerHits, showAnnot, center, span, resizeTick]);
 
   if (!alignment || !variantResult) return null;
 

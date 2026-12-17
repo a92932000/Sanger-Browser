@@ -38,21 +38,6 @@ export async function dispatchAb1FilesToStore(
   await activeDispatcher(files, overrideRef, options);
 }
 
-export async function dispatchReferenceFileToStore(
-  file: File | null,
-  realignFn?: (txt: string | null, name: string | null) => void
-): Promise<void> {
-  const state = useAnalysisStore.getState();
-  if (!file) {
-    state.setFasta(null, null);
-    if (realignFn) realignFn(null, null);
-    return;
-  }
-  const txt = await file.text();
-  state.setFasta(txt, file.name);
-  if (realignFn) realignFn(txt, file.name);
-}
-
 export async function collectFilesFromDirectoryHandle(
   dirHandle: FileSystemDirectoryHandle
 ): Promise<{

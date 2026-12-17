@@ -54,6 +54,12 @@ export const HeatmapView: React.FC = () => {
   const filterCfg = hmFilter;
   const [previewCfg, setPreviewCfg] = useState<ExportConfig | null>(null);
 
+  useEffect(() => {
+    setDraftMin(hmFilter.draftMin);
+    setDraftMax(hmFilter.draftMax);
+    setDraftList(hmFilter.draftList);
+  }, [hmFilter.draftMin, hmFilter.draftMax, hmFilter.draftList]);
+
   const active = samples.filter((s) => s.use && alignment?.reads[s.id]?.ok);
   const ploidy = Math.max(1, globalPloidy || 3);
 
@@ -326,21 +332,22 @@ export const HeatmapView: React.FC = () => {
 
   return (
     <div>
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: 14,
-          alignItems: 'center',
-          marginTop: 8,
-          marginBottom: 10,
-          padding: '6px 10px',
-          background: '#F8FAFC',
-          border: '1px solid #E2E8F0',
-          borderRadius: 6,
-          fontSize: 12,
-        }}
-      >
+      <div className="view-toolbar">
+        <div style={{ flexBasis: '100%', display: 'flex', alignItems: 'center' }}>
+          <span
+            style={{
+              fontWeight: 600,
+              color: 'var(--text-primary, #0f172a)',
+              background: 'var(--bg-subtle, #f1f5f9)',
+              border: '1px solid var(--border-subtle, #e2e8f0)',
+              borderRadius: 999,
+              padding: '2px 10px',
+              fontSize: 11.5,
+            }}
+          >
+            Display variants: {filteredSites.length} / {variantResult.sites.length}
+          </span>
+        </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
             <input

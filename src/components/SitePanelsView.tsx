@@ -39,30 +39,32 @@ export const SitePanelsView: React.FC = () => {
   const setViewport = useDisplayStore((s) => s.setViewport);
   const setActiveTab = useDisplayStore((s) => s.setActiveTab);
 
-  const [letterMode, setLetterMode] = useState<BaseLetterMode>('mirror');
+  const letterMode = useDisplayStore((s) => s.letterMode);
+  const setLetterMode = useDisplayStore((s) => s.setLetterMode);
   const [scaleMode, setScaleMode] = useState<'cell' | 'site' | 'sample'>('cell');
   const [flank, setFlank] = useState(1);
   const [rowPx, setRowPx] = useState(48);
   const [unitW, setUnitW] = useState(22);
-  const [maxSites, setMaxSites] = useState(12);
+  const [maxSites, setMaxSites] = useState(0);
 
   const [labelPt, setLabelPt] = useState(10);
   const [basePt, setBasePt] = useState(10);
   const [lwd, setLwd] = useState(1.5);
   const [gapLines, setGapLines] = useState(0.5);
 
-  const [draftMin, setDraftMin] = useState('');
-  const [draftMax, setDraftMax] = useState('');
-  const [draftList, setDraftList] = useState('');
-  const [filterCfg, setFilterCfg] = useState<{
-    min: number | null;
-    max: number | null;
-    list: number[];
-  }>({
-    min: null,
-    max: null,
-    list: [],
-  });
+  const hmFilter = useDisplayStore((s) => s.hmFilter);
+  const updateDisplay = useDisplayStore((s) => s.updateDisplay);
+  const [draftMin, setDraftMin] = useState(hmFilter.draftMin);
+  const [draftMax, setDraftMax] = useState(hmFilter.draftMax);
+  const [draftList, setDraftList] = useState(hmFilter.draftList);
+  const filterCfg = hmFilter;
+  const labelCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    setDraftMin(hmFilter.draftMin);
+    setDraftMax(hmFilter.draftMax);
+    setDraftList(hmFilter.draftList);
+  }, [hmFilter.draftMin, hmFilter.draftMax, hmFilter.draftList]);
   const [previewCfg, setPreviewCfg] = useState<ExportConfig | null>(null);
 
   const active = useMemo(
@@ -79,7 +81,7 @@ export const SitePanelsView: React.FC = () => {
       if (filterCfg.min !== null) list = list.filter((s) => s.pos >= filterCfg.min!);
       if (filterCfg.max !== null) list = list.filter((s) => s.pos <= filterCfg.max!);
     }
-    return list.slice(0, maxSites);
+    return maxSites > 0 ? list.slice(0, maxSites) : list;
   }, [variantResult, filterCfg, maxSites]);
 
   const effRowH =
@@ -448,6 +450,29 @@ export const SitePanelsView: React.FC = () => {
     ctx.scale(dpr, dpr);
     drawScene(ctx);
     ctx.restore();
+
+    const lCanvas = labelCanvasRef.current;
+    if (lCanvas) {
+      const lCtx = lCanvas.getContext('2d');
+      if (lCtx) {
+        const lw = siteLayout.labelW;
+        lCanvas.width = Math.round(lw * dpr);
+        lCanvas.height = Math.round(height * dpr);
+        lCanvas.style.width = `${lw}px`;
+        lCanvas.style.height = `${height}px`;
+        lCtx.save();
+        lCtx.setTransform(1, 0, 0, 1, 0, 0);
+        lCtx.scale(dpr, dpr);
+        drawScene(lCtx);
+        lCtx.strokeStyle = '#E2E8F0';
+        lCtx.lineWidth = 1;
+        lCtx.beginPath();
+        lCtx.moveTo(lw - 0.5, 0);
+        lCtx.lineTo(lw - 0.5, height);
+        lCtx.stroke();
+        lCtx.restore();
+      }
+    }
   }, [
     alignment,
     variantResult,
@@ -541,21 +566,22 @@ export const SitePanelsView: React.FC = () => {
 
   return (
     <div>
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: 10,
-          alignItems: 'center',
-          marginTop: 8,
-          marginBottom: 8,
-          padding: '6px 10px',
-          background: '#F8FAFC',
-          border: '1px solid #E2E8F0',
-          borderRadius: 6,
-          fontSize: 12,
-        }}
-      >
+      <div className="view-toolbar">
+        <div style={{ flexBasis: '100%', display: 'flex', alignItems: 'center' }}>
+          <span
+            style={{
+              fontWeight: 600,
+              color: 'var(--text-primary, #0f172a)',
+              background: 'var(--bg-subtle, #f1f5f9)',
+              border: '1px solid var(--border-subtle, #e2e8f0)',
+              borderRadius: 999,
+              padding: '2px 10px',
+              fontSize: 11.5,
+            }}
+          >
+            Display variants: {sites.length} / {variantResult.sites.length}
+          </span>
+        </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <span style={{ color: '#475569' }}>Base letters</span>
           <select
@@ -710,10 +736,15 @@ export const SitePanelsView: React.FC = () => {
                   .split(/[\s,;]+/)
                   .map((x) => parseInt(x, 10))
                   .filter((n) => Number.isFinite(n));
-                setFilterCfg({
-                  min: draftMin.trim() ? Number(draftMin) : null,
-                  max: draftMax.trim() ? Number(draftMax) : null,
-                  list: nums,
+                updateDisplay({
+                  hmFilter: {
+                    min: draftMin.trim() ? Number(draftMin) : null,
+                    max: draftMax.trim() ? Number(draftMax) : null,
+                    list: nums,
+                    draftMin,
+                    draftMax,
+                    draftList,
+                  },
                 });
               }}
             >
@@ -726,7 +757,16 @@ export const SitePanelsView: React.FC = () => {
                 setDraftMin('');
                 setDraftMax('');
                 setDraftList('');
-                setFilterCfg({ min: null, max: null, list: [] });
+                updateDisplay({
+                  hmFilter: {
+                    min: null,
+                    max: null,
+                    list: [],
+                    draftMin: '',
+                    draftMax: '',
+                    draftList: '',
+                  },
+                });
               }}
             >
               Clear
@@ -744,10 +784,10 @@ export const SitePanelsView: React.FC = () => {
           onDownload={handleDownload}
         />
 
-        <button type="button" className="btn-secondary" onClick={handleExportVcf}>
-          Export VCF
-        </button>
-      </div>
+          <button type="button" className="btn-secondary" onClick={handleExportVcf}>
+            Export VCF
+          </button>
+        </div>
 
       <div style={{ fontSize: 12, color: '#64748B', marginBottom: 8 }}>
         Each panel shows the variant base and the flank (± bp) on each side for all samples; click a panel to centre the other tabs on that site.
@@ -756,12 +796,38 @@ export const SitePanelsView: React.FC = () => {
       {sites.length === 0 ? (
         <div className="info-box">No variants match the current settings / filter.</div>
       ) : (
-        <div style={{ overflowX: 'auto', background: '#FFFFFF', padding: '4px 0' }}>
-          <canvas
-            ref={canvasRef}
-            onClick={handleCanvasClick}
-            style={{ cursor: 'pointer', display: 'block' }}
-          />
+        <div
+          style={{
+            position: 'relative',
+            overflowX: 'auto',
+            background: '#FFFFFF',
+            padding: '4px 0',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'flex-start', width: siteLayout.totalWidth }}>
+            <canvas
+              ref={labelCanvasRef}
+              style={{
+                position: 'sticky',
+                left: 0,
+                zIndex: 2,
+                flexShrink: 0,
+                pointerEvents: 'none',
+                display: 'block',
+                background: '#FFFFFF',
+              }}
+            />
+            <canvas
+              ref={canvasRef}
+              onClick={handleCanvasClick}
+              style={{
+                cursor: 'pointer',
+                display: 'block',
+                flexShrink: 0,
+                marginLeft: -siteLayout.labelW,
+              }}
+            />
+          </div>
         </div>
       )}
     </div>

@@ -18,71 +18,744 @@ import { compVec } from './aligner';
  * Port of R's estimate_ploidy():
  * Estimates copy number (2..6) from isolated secondary peak ratios.
  */
-export function estimatePloidyForRead(
+export interface PloidyCandidateScore {
+  ploidy: number;
+  accuracy: number;
+  informativeSNPs: number;
+  likelihood: number;
+  isMitoticRecomb?: boolean;
+  exclusiveSupportCount?: number;
+  exclusiveSupportRatio?: number;
+  disqualifiedByNestedGate?: string;
+}
+
+export interface PloidySnpDiagnostic {
+  coord: number;
+  mm: number;
+  directedFreq?: number;
+  muCtl: number | null;
+  sigmaCtl: number;
+  weight: number;
+  residualZ: number;
+  looPloidy: number | null;
+  looMarginDelta: number;
+  isOutlier: boolean;
+  isLoh?: boolean;
+  isAlleleSwap?: boolean;
+}
+
+export interface PloidyDiagnosis {
+  estimatedPloidy: number | null;
+  isMitoticRecomb?: boolean;
+  expectedPloidy: number;
+  totalInformativeSNPs: number;
+  lohCount?: number;
+  swapCount?: number;
+  usedCoords: number[];
+  candidateCoords: number[];
+  confidence: number;
+  looStability: number;
+  outlierCoords: number[];
+  snpDetails: PloidySnpDiagnostic[];
+  candidateScores: PloidyCandidateScore[];
+}
+
+export interface PloidyEstimateOptions {
+  t5?: number;
+  t3?: number;
+  mmin?: number;
+  expectedPloidy?: number;
+  cleanMask?: Uint8Array;
+  controlReads?: AlignedRead[];
+  controlMasks?: Record<string, Uint8Array>;
+  includedCoords?: number[] | null;
+}
+
+function buildPloidyCandidates(expectedPloidy?: number): number[] {
+  const candidates = [2, 3, 4, 5, 6];
+  if (expectedPloidy && expectedPloidy >= 2 && expectedPloidy <= 6) {
+    candidates.sort((a, b) => {
+      const da = Math.abs(a - expectedPloidy);
+      const db = Math.abs(b - expectedPloidy);
+      if (da !== db) return da - db;
+      return b - a; // N+1 before N-1 when equidistant
+    });
+  }
+  return candidates;
+}
+
+interface CleanCoordReadout {
+  mm: number;
+  s1: number;
+  majorBase: BaseChar;
+  minorBase: BaseChar;
+  chSig: Record<'A' | 'C' | 'G' | 'T', number>;
+}
+
+function extractCleanReadoutByCoord(
   rd: AlignedRead,
-  t5 = 40,
-  t3 = 30,
-  mmin = 0.15
-): number | null {
-  if (!rd.ok) return null;
+  t5: number,
+  t3: number,
+  cleanMask?: Uint8Array
+): Map<number, CleanCoordReadout> {
+  const out = new Map<number, CleanCoordReadout>();
+  if (!rd.ok) return out;
   const trimStart = rd.flipped ? t3 : t5;
   const trimEnd = rd.flipped ? t5 : t3;
   const i1 = Math.max(0, trimStart);
   const i2 = Math.min(rd.p1.length - 1, rd.p1.length - 1 - trimEnd);
-  if (i2 - i1 < 30) return null;
+  if (i2 - i1 < 30) return out;
 
   const validIdx: number[] = [];
   for (let i = i1; i <= i2; i++) {
-    if (rd.coord[i] !== NO_COORD) validIdx.push(i);
+    if (rd.coord[i] === NO_COORD) continue;
+    if (cleanMask && !cleanMask[i]) continue;
+    validIdx.push(i);
   }
-  if (validIdx.length < 30) return null;
+  if (validIdx.length < 30) return out;
 
   const m = validIdx.length;
   const s1 = new Float32Array(m);
   const mm = new Float32Array(m);
+  const majors: BaseChar[] = new Array(m);
+  const minors: BaseChar[] = new Array(m);
+  const chSigs: Array<Record<'A' | 'C' | 'G' | 'T', number>> = new Array(m);
+  const chNames: ('A' | 'C' | 'G' | 'T')[] = ['A', 'C', 'G', 'T'];
 
   for (let k = 0; k < m; k++) {
     const idx = validIdx[k];
-    const vals = [rd.sig.A[idx], rd.sig.C[idx], rd.sig.G[idx], rd.sig.T[idx]].sort(
-      (a, b) => b - a
-    );
-    s1[k] = vals[0];
-    const s2 = Math.max(0, vals[1]);
-    mm[k] = s2 / Math.max(vals[0] + s2, 1);
+    const sigObj = {
+      A: Math.max(0, rd.sig.A[idx]),
+      C: Math.max(0, rd.sig.C[idx]),
+      G: Math.max(0, rd.sig.G[idx]),
+      T: Math.max(0, rd.sig.T[idx]),
+    };
+    chSigs[k] = sigObj;
+    const pairs = chNames
+      .map((b) => ({ b, v: sigObj[b] }))
+      .sort((a, b) => b.v - a.v);
+    s1[k] = pairs[0].v;
+    const s2 = pairs[1].v;
+    mm[k] = s2 / Math.max(pairs[0].v + s2, 1);
+    majors[k] = pairs[0].b;
+    minors[k] = pairs[1].b;
   }
 
   const medS1 = medianOfArray(s1);
-  const isolated: number[] = [];
   for (let k = 0; k < m; k++) {
     const prevMm = k > 0 ? mm[k - 1] : 0;
     const nextMm = k < m - 1 ? mm[k + 1] : 0;
-    if (s1[k] >= 0.3 * medS1 && prevMm < 0.12 && nextMm < 0.12 && mm[k] >= mmin) {
-      isolated.push(mm[k]);
+    if (s1[k] >= 0.3 * medS1 && prevMm < 0.12 && nextMm < 0.12) {
+      out.set(rd.coord[validIdx[k]], {
+        mm: mm[k],
+        s1: s1[k],
+        majorBase: majors[k],
+        minorBase: minors[k],
+        chSig: chSigs[k],
+      });
     }
   }
-  if (isolated.length < 4) return null;
+  return out;
+}
 
-  const scores: { n: number; sc: number }[] = [];
-  for (let n = 2; n <= 6; n++) {
-    const half = Math.floor(n / 2);
-    const expected: number[] = [];
-    for (let j = 1; j <= half; j++) expected.push(j / n);
+interface InternalSnpObs {
+  coord: number;
+  mm: number;
+  /** Directed frequency of WT minor allele in sample: S(A_min) / (S(A_maj) + S(A_min)) in [0, 1], or mm when no control */
+  fSmp: number;
+  muCtl: number | null;
+  sigmaCtl: number;
+  weight: number;
+  isLoh: boolean;
+}
 
-    let hits = 0;
-    for (const x of isolated) {
-      let minDist = Infinity;
-      for (const e of expected) {
-        const d = Math.abs(x - e);
-        if (d < minDist) minDist = d;
+/**
+ * Exact allele-specific dye-efficiency odds projection:
+ * Given WT ploidy N, WT minor copy count d0, and observed WT minor signal fraction muCtl in (0, 1),
+ * returns expected directed signal fraction f in [0, 1] when new ploidy is M and new minor copy count is dNew.
+ */
+function projectDirectedDyeFreq(
+  dNew: number,
+  M: number,
+  d0: number,
+  N: number,
+  muCtl: number
+): number {
+  if (dNew <= 0) return 0;
+  if (dNew >= M) return 1;
+  const num = dNew * (N - d0) * muCtl;
+  const den = (M - dNew) * d0 * (1 - muCtl) + num;
+  return den > 0 ? Math.max(0, Math.min(1, num / den)) : dNew / M;
+}
+
+function getDirectedTargetsForCandidate(
+  M: number,
+  expectedPloidy: number,
+  muCtl: number | null,
+  allowMitoticRecomb = false
+): number[] {
+  const half = Math.floor(M / 2);
+  const theoretical: number[] = [];
+  for (let j = 1; j <= half; j++) theoretical.push(j / M);
+
+  if (muCtl === null || expectedPloidy < 2) {
+    return theoretical;
+  }
+
+  const N = expectedPloidy;
+  if (M === N && !allowMitoticRecomb) {
+    return [muCtl];
+  }
+
+  const targets: number[] = [];
+  const addTarget = (val: number) => {
+    const clean = val <= 0.001 ? 0 : val >= 0.999 ? 1 : Math.min(0.95, Math.max(0.05, val));
+    if (!targets.some((x) => Math.abs(x - clean) <= 0.03)) {
+      targets.push(clean);
+    }
+  };
+
+  // Primary WT minor dosage d0; if muCtl >= 0.44 in odd ploidy (strong dye bias near 0.50 boundary),
+  // also admit the complementary dosage N - d0 where dye bias inverted major/minor ordering in WT.
+  const primaryD0 = Math.max(1, Math.min(Math.floor(N / 2), Math.round(muCtl * N)));
+  const d0List =
+    muCtl >= 0.44 && N % 2 === 1 && N - primaryD0 !== primaryD0
+      ? [primaryD0, N - primaryD0]
+      : [primaryD0];
+
+  for (const d0 of d0List) {
+    if (M === N && allowMitoticRecomb) {
+      // Single mitotic recombination / haplotype replacement event shifts allele dosage by -1, 0, or +1
+      const dMin = Math.max(0, d0 - 1);
+      const dMax = Math.min(N, d0 + 1);
+      for (let dNew = dMin; dNew <= dMax; dNew++) {
+        addTarget(projectDirectedDyeFreq(dNew, N, d0, N, muCtl));
       }
-      if (minDist <= 0.07) hits++;
+    } else if (M < N) {
+      // Copy-loss transition model: losing L = N - M chromosomes without duplication
+      const L = N - M;
+      const rMin = Math.max(0, L - (N - d0));
+      const rMax = Math.min(L, d0);
+      for (let r = rMin; r <= rMax; r++) {
+        const dNew = d0 - r;
+        addTarget(projectDirectedDyeFreq(dNew, M, d0, N, muCtl));
+      }
+    } else {
+      // Copy-gain transition model: gaining delta = M - N copies of existing chromosomes without loss
+      const delta = M - N;
+      for (let a = 0; a <= delta; a++) {
+        const dNew = d0 + a;
+        addTarget(projectDirectedDyeFreq(dNew, M, d0, N, muCtl));
+      }
     }
-    scores.push({ n, sc: hits / isolated.length });
   }
 
-  const maxSc = Math.max(...scores.map((s) => s.sc));
-  const best = scores.find((s) => s.sc >= maxSc - 0.15);
-  return best ? best.n : null;
+  return targets.sort((a, b) => a - b);
+}
+
+function minDistToDirectedTargets(obsVal: number, targets: number[], hasControl: boolean): number {
+  let minDist = Infinity;
+  for (const t of targets) {
+    let d: number;
+    if (hasControl && t === 0) {
+      d = Math.max(0, obsVal - 0.03);
+    } else if (hasControl && t === 1) {
+      d = Math.max(0, 1 - obsVal - 0.03);
+    } else {
+      d = Math.abs(obsVal - t);
+    }
+    if (d < minDist) minDist = d;
+  }
+  return minDist;
+}
+
+interface PloidyEvalResult {
+  estimatedPloidy: number | null;
+  isMitoticRecomb: boolean;
+  candidateScores: PloidyCandidateScore[];
+  normMargin: number;
+  topPloidyFallback: number;
+}
+
+function scoreSingleCandidateModel(
+  M: number,
+  obsList: InternalSnpObs[],
+  expectedPloidy: number,
+  totalW: number,
+  allowMitoticRecomb: boolean
+): {
+  score: PloidyCandidateScore;
+  dists: number[];
+} {
+  const tol = Math.min(0.05, 0.25 / M);
+  let weightedHits = 0;
+  let totalLogLik = 0;
+  let maxTargets = 1;
+  const dists: number[] = [];
+
+  for (const obs of obsList) {
+    const hasCtl = obs.muCtl !== null;
+    const targets = getDirectedTargetsForCandidate(
+      M,
+      expectedPloidy,
+      obs.muCtl,
+      allowMitoticRecomb
+    );
+    if (targets.length > maxTargets) maxTargets = targets.length;
+
+    const obsVal = hasCtl ? obs.fSmp : obs.mm;
+    const minDist = minDistToDirectedTargets(obsVal, targets, hasCtl);
+    dists.push(minDist);
+
+    if (minDist <= tol) weightedHits += obs.weight;
+    const z = Math.min(3.5, minDist / obs.sigmaCtl);
+    totalLogLik += obs.weight * (-0.5 * z * z);
+  }
+
+  const bicPenalty = (0.5 * Math.log(Math.max(4, obsList.length)) + 1.5) * (maxTargets - 1);
+  totalLogLik -= bicPenalty;
+
+  return {
+    dists,
+    score: {
+      ploidy: M,
+      accuracy: totalW > 0 ? weightedHits / totalW : 0,
+      informativeSNPs: obsList.length,
+      likelihood: totalLogLik,
+      isMitoticRecomb: allowMitoticRecomb || undefined,
+    },
+  };
+}
+
+function evaluatePloidyOnObs(
+  obsList: InternalSnpObs[],
+  candidates: number[],
+  expectedPloidy: number,
+  minSnps = 4
+): PloidyEvalResult {
+  if (obsList.length < minSnps) {
+    return {
+      estimatedPloidy: null,
+      isMitoticRecomb: false,
+      candidateScores: [],
+      normMargin: 0,
+      topPloidyFallback: expectedPloidy,
+    };
+  }
+
+  const totalW = obsList.reduce((acc, o) => acc + o.weight, 0);
+  const rawScores = new Map<number, PloidyCandidateScore>();
+  const perObsDist = new Map<number, number[]>();
+  const hasAnyControl = obsList.some((o) => o.muCtl !== null);
+
+  for (const M of candidates) {
+    const baseRes = scoreSingleCandidateModel(M, obsList, expectedPloidy, totalW, false);
+    let chosen = baseRes;
+
+    // For M === expectedPloidy with WT controls, also test Copy-Neutral Mitotic Recombination (MR)
+    if (M === expectedPloidy && hasAnyControl && expectedPloidy >= 2) {
+      const mrRes = scoreSingleCandidateModel(M, obsList, expectedPloidy, totalW, true);
+      const tolN = Math.min(0.05, 0.25 / M);
+      let recombShiftedHits = 0;
+      let retainedNPloidHetHits = 0;
+
+      for (let i = 0; i < obsList.length; i++) {
+        const obs = obsList[i];
+        const dWt = baseRes.dists[i];
+        const dMr = mrRes.dists[i];
+        const shiftMargin = Math.max(0.04, 1.5 * obs.sigmaCtl);
+        if (dMr <= tolN && dWt > tolN && dWt - dMr >= shiftMargin) {
+          recombShiftedHits++;
+        }
+        if (obs.mm >= 0.12 && dMr <= tolN) {
+          if (M % 2 === 0 || Math.abs(obs.fSmp - 0.5) >= 0.05) {
+            retainedNPloidHetHits++;
+          }
+        }
+      }
+
+      const minHetNeed = obsList.length >= 4 ? 2 : 1;
+      if (
+        recombShiftedHits >= 1 &&
+        retainedNPloidHetHits >= minHetNeed &&
+        mrRes.score.likelihood > baseRes.score.likelihood + 1.0
+      ) {
+        chosen = mrRes;
+      }
+    }
+
+    perObsDist.set(M, chosen.dists);
+    rawScores.set(M, chosen.score);
+  }
+
+  // Nested Ploidy Exclusive Ratio Support Gate:
+  // For (2x c 4x), (2x c 6x), (3x c 6x), require >= 2 independent SNPs and >= 25% weighted support
+  // on ratios uniquely explained by M_high (and not M_low).
+  for (const M of candidates) {
+    const scoreHigh = rawScores.get(M)!;
+    const distsHigh = perObsDist.get(M)!;
+    const tolHigh = Math.min(0.05, 0.25 / M);
+    const divisors = candidates.filter((d) => d < M && M % d === 0);
+    if (divisors.length === 0) continue;
+
+    let worstExclCount = Infinity;
+    let worstExclRatio = Infinity;
+    let failedReason: string | undefined;
+
+    for (const dLow of divisors) {
+      const distsLow = perObsDist.get(dLow)!;
+      const tolLow = Math.min(0.05, 0.25 / dLow);
+      let exclCount = 0;
+      let exclWeight = 0;
+
+      for (let i = 0; i < obsList.length; i++) {
+        const dh = distsHigh[i];
+        const dl = distsLow[i];
+        const marginNeed = Math.max(0.035, 1.5 * obsList[i].sigmaCtl);
+        if (dh <= tolHigh && dl > tolLow && dl - dh >= marginNeed) {
+          exclCount++;
+          exclWeight += obsList[i].weight;
+        }
+      }
+
+      const exclRatio = totalW > 0 ? exclWeight / totalW : 0;
+      if (exclRatio < worstExclRatio) {
+        worstExclRatio = exclRatio;
+        worstExclCount = exclCount;
+      }
+      if (!failedReason && (exclCount < 2 || exclRatio < 0.25)) {
+        failedReason = `Lacks ${M}x-exclusive allele ratios vs ${dLow}x (${exclCount}/${obsList.length}, ${(exclRatio * 100).toFixed(0)}% < 25%)`;
+      }
+    }
+
+    if (Number.isFinite(worstExclRatio)) {
+      scoreHigh.exclusiveSupportCount = worstExclCount;
+      scoreHigh.exclusiveSupportRatio = worstExclRatio;
+    }
+    if (failedReason) {
+      scoreHigh.disqualifiedByNestedGate = failedReason;
+    }
+  }
+
+  const candidateScores = candidates.map((M) => rawScores.get(M)!);
+  const MIN_ACCURACY = 0.6;
+  const qualified = candidateScores.filter(
+    (c) => c.accuracy >= MIN_ACCURACY && !c.disqualifiedByNestedGate
+  );
+
+  const byLikAll = [...candidateScores]
+    .filter((c) => !c.disqualifiedByNestedGate)
+    .sort((a, b) => b.likelihood - a.likelihood);
+  const topPloidyFallback = byLikAll[0]?.ploidy ?? expectedPloidy;
+
+  if (qualified.length === 0) {
+    return {
+      estimatedPloidy: null,
+      isMitoticRecomb: false,
+      candidateScores,
+      normMargin: 0,
+      topPloidyFallback,
+    };
+  }
+
+  const ranked = [...qualified].sort((a, b) => {
+    if (Math.abs(b.likelihood - a.likelihood) > 1e-6) return b.likelihood - a.likelihood;
+    return b.accuracy - a.accuracy;
+  });
+
+  const best = ranked[0];
+  const second = ranked[1];
+  const rawMargin = second
+    ? best.likelihood - second.likelihood
+    : Math.max(0.5, 4 + best.likelihood / Math.max(1, totalW));
+  const normMargin = totalW > 0 ? rawMargin / totalW : 0;
+
+  if (second) {
+    const accDiff = best.accuracy - second.accuracy;
+    const llDiff = best.likelihood - second.likelihood;
+    if (accDiff < 0.08 && llDiff < 0.5) {
+      return {
+        estimatedPloidy: null,
+        isMitoticRecomb: false,
+        candidateScores,
+        normMargin,
+        topPloidyFallback: best.ploidy,
+      };
+    }
+  }
+
+  return {
+    estimatedPloidy: best.ploidy,
+    isMitoticRecomb: Boolean(best.isMitoticRecomb),
+    candidateScores,
+    normMargin,
+    topPloidyFallback: best.ploidy,
+  };
+}
+
+/**
+ * Multi-Control Calibration + Control-Guided Dosage Inference
+ * with Directed Dye-Odds Mitotic Recombination Model, Nested-Ploidy Gate, and LOO Diagnostics.
+ */
+export function diagnosePloidyForRead(
+  rd: AlignedRead,
+  opts: PloidyEstimateOptions = {}
+): PloidyDiagnosis {
+  const t5 = opts.t5 ?? 40;
+  const t3 = opts.t3 ?? 30;
+  const mmin = opts.mmin ?? 0.15;
+  const expectedPloidy = opts.expectedPloidy ?? 3;
+  const candidates = buildPloidyCandidates(expectedPloidy);
+
+  const smpCleanMap = extractCleanReadoutByCoord(rd, t5, t3, opts.cleanMask);
+  const smpHetMap = new Map<number, CleanCoordReadout>();
+  for (const [coord, info] of smpCleanMap.entries()) {
+    if (info.mm >= mmin) smpHetMap.set(coord, info);
+  }
+
+  const ctlCleanMaps = (opts.controlReads || [])
+    .filter((c) => c && c.ok && c.id !== rd.id)
+    .map((c) => extractCleanReadoutByCoord(c, t5, t3, opts.controlMasks?.[c.id]));
+
+  const includeSet = opts.includedCoords ? new Set(opts.includedCoords) : null;
+  const candidateCoordSet = new Set<number>(smpHetMap.keys());
+  const chNames: ('A' | 'C' | 'G' | 'T')[] = ['A', 'C', 'G', 'T'];
+
+  // Build SNP-specific directed reference distribution from WT controls (preserving LOH and allele-swap MR sites)
+  const snpObs: InternalSnpObs[] = [];
+  if (ctlCleanMaps.length > 0) {
+    const ctlCandidateCoords = new Set<number>();
+    for (const cm of ctlCleanMaps) {
+      for (const [coord, info] of cm.entries()) {
+        if (info.mm >= mmin) ctlCandidateCoords.add(coord);
+      }
+    }
+
+    for (const coord of ctlCandidateCoords) {
+      const smpHit = smpCleanMap.get(coord);
+      if (!smpHit) continue;
+
+      // Determine consensus WT major & minor alleles across control replicates
+      const sumSig: Record<'A' | 'C' | 'G' | 'T', number> = { A: 0, C: 0, G: 0, T: 0 };
+      const ctlHits: CleanCoordReadout[] = [];
+      for (const cm of ctlCleanMaps) {
+        const hit = cm.get(coord);
+        if (hit) {
+          ctlHits.push(hit);
+          for (const b of chNames) sumSig[b] += hit.chSig[b];
+        }
+      }
+      if (ctlHits.length === 0) continue;
+
+      const rankedBases = [...chNames].sort((a, b) => sumSig[b] - sumSig[a]);
+      const ctrlMajBase = rankedBases[0];
+      const ctrlMinBase = rankedBases[1];
+
+      const ctlVals: number[] = [];
+      for (const hit of ctlHits) {
+        const tot = hit.chSig[ctrlMajBase] + hit.chSig[ctrlMinBase];
+        if (tot > 0) ctlVals.push(hit.chSig[ctrlMinBase] / tot);
+      }
+      if (ctlVals.length === 0) continue;
+
+      const muCtl = medianOfArray(new Float32Array(ctlVals));
+      if (muCtl < mmin) continue; // must be genuinely heterozygous in WT control
+
+      const devs = new Float32Array(ctlVals.map((v) => Math.abs(v - muCtl)));
+      const mad = ctlVals.length > 1 ? medianOfArray(devs) : 0;
+      if (mad > 0.06) continue; // exclude unstable WT control SNP
+
+      // Sample's dominant allele(s) must belong to the biallelic WT pair {ctrlMajBase, ctrlMinBase}
+      const inPairMaj = smpHit.majorBase === ctrlMajBase || smpHit.majorBase === ctrlMinBase;
+      const inPairMin =
+        smpHit.mm < 0.12 || smpHit.minorBase === ctrlMajBase || smpHit.minorBase === ctrlMinBase;
+      if (!inPairMaj || !inPairMin) continue;
+
+      const smpPairTot = smpHit.chSig[ctrlMajBase] + smpHit.chSig[ctrlMinBase];
+      if (smpPairTot <= 0) continue;
+      const fSmp = smpHit.chSig[ctrlMinBase] / smpPairTot;
+
+      candidateCoordSet.add(coord);
+      if (includeSet && !includeSet.has(coord)) continue;
+
+      const sigmaCtl = Math.max(0.025, 1.4826 * mad);
+      const weight = 1 / (1 + (mad / 0.03) ** 2);
+      const isLoh = smpHit.mm < 0.1 || fSmp < 0.08 || fSmp > 0.92;
+      snpObs.push({ coord, mm: smpHit.mm, fSmp, muCtl, sigmaCtl, weight, isLoh });
+    }
+  }
+
+  const candidateCoords = Array.from(candidateCoordSet).sort((a, b) => a - b);
+
+  // Fallback to single-sample heterozygous mode if no controls or < 4 control-calibrated sites
+  const useObs: InternalSnpObs[] = (
+    snpObs.length >= 4
+      ? snpObs
+      : Array.from(smpHetMap.entries())
+          .filter(([coord]) => !includeSet || includeSet.has(coord))
+          .map(([coord, { mm }]) => ({
+            coord,
+            mm,
+            fSmp: mm,
+            muCtl: null as number | null,
+            sigmaCtl: 0.035,
+            weight: 1,
+            isLoh: false,
+          }))
+  ).sort((a, b) => a.coord - b.coord);
+
+  const usedCoords = useObs.map((o) => o.coord);
+  const lohCount = useObs.filter((o) => o.isLoh).length;
+
+  if (useObs.length < 4) {
+    return {
+      estimatedPloidy: null,
+      isMitoticRecomb: false,
+      expectedPloidy,
+      totalInformativeSNPs: useObs.length,
+      lohCount,
+      swapCount: 0,
+      usedCoords,
+      candidateCoords,
+      confidence: 0,
+      looStability: 0,
+      outlierCoords: [],
+      snpDetails: [],
+      candidateScores: [],
+    };
+  }
+
+  const fullEval = evaluatePloidyOnObs(useObs, candidates, expectedPloidy, 4);
+  const refPloidy = fullEval.estimatedPloidy ?? fullEval.topPloidyFallback;
+
+  // Exact Leave-One-Out (Jackknife) stability & per-site influence diagnostics
+  let concordantLoo = 0;
+  let swapCount = 0;
+  const snpDetails: PloidySnpDiagnostic[] = [];
+  const outlierCoords: number[] = [];
+
+  for (let i = 0; i < useObs.length; i++) {
+    const obs = useObs[i];
+    const subObs = useObs.filter((_, j) => j !== i);
+    const looEval = evaluatePloidyOnObs(subObs, candidates, expectedPloidy, Math.min(4, subObs.length));
+    if (fullEval.estimatedPloidy !== null && looEval.estimatedPloidy === fullEval.estimatedPloidy) {
+      concordantLoo++;
+    }
+
+    const anchorPloidy = looEval.estimatedPloidy ?? refPloidy;
+    const useMrTargets =
+      anchorPloidy === expectedPloidy &&
+      (looEval.isMitoticRecomb || fullEval.isMitoticRecomb);
+    const hasCtl = obs.muCtl !== null;
+    const targets = getDirectedTargetsForCandidate(
+      anchorPloidy,
+      expectedPloidy,
+      obs.muCtl,
+      useMrTargets
+    );
+    const dist = minDistToDirectedTargets(hasCtl ? obs.fSmp : obs.mm, targets, hasCtl);
+    const residualZ = dist / obs.sigmaCtl;
+    const looMarginDelta = looEval.normMargin - fullEval.normMargin;
+
+    const flipsCall =
+      fullEval.estimatedPloidy !== looEval.estimatedPloidy && looMarginDelta > 0.05;
+    const isOutlier =
+      residualZ > 2.2 || (residualZ > 1.5 && (looMarginDelta > 0.12 || flipsCall));
+
+    const isAlleleSwap =
+      !obs.isLoh &&
+      obs.muCtl !== null &&
+      ((obs.fSmp >= 0.58 && obs.fSmp - obs.muCtl > 0.16) ||
+        (fullEval.isMitoticRecomb && Math.abs(obs.fSmp - obs.muCtl) > 0.16));
+
+    if (isAlleleSwap) swapCount++;
+    if (isOutlier) outlierCoords.push(obs.coord);
+    snpDetails.push({
+      coord: obs.coord,
+      mm: obs.mm,
+      directedFreq: obs.muCtl !== null ? obs.fSmp : undefined,
+      muCtl: obs.muCtl,
+      sigmaCtl: obs.sigmaCtl,
+      weight: obs.weight,
+      residualZ,
+      looPloidy: looEval.estimatedPloidy,
+      looMarginDelta,
+      isOutlier,
+      isLoh: obs.isLoh,
+      isAlleleSwap,
+    });
+  }
+
+  const looStability =
+    fullEval.estimatedPloidy !== null && useObs.length > 0
+      ? concordantLoo / useObs.length
+      : 0;
+
+  if (fullEval.estimatedPloidy === null) {
+    return {
+      estimatedPloidy: null,
+      isMitoticRecomb: false,
+      expectedPloidy,
+      totalInformativeSNPs: useObs.length,
+      lohCount,
+      swapCount,
+      usedCoords,
+      candidateCoords,
+      confidence: 0,
+      looStability: 0,
+      outlierCoords,
+      snpDetails,
+      candidateScores: fullEval.candidateScores,
+    };
+  }
+
+  const ranked = fullEval.candidateScores
+    .filter((c) => c.accuracy >= 0.6 && !c.disqualifiedByNestedGate)
+    .sort((a, b) => b.likelihood - a.likelihood);
+  const best = ranked[0];
+  const second = ranked[1];
+  const marginBonus = second
+    ? Math.min(0.25, Math.max(0, (best.likelihood - second.likelihood) * 0.05))
+    : 0.2;
+  const rawConf = Math.min(1, Math.max(0, best.accuracy * 0.75 + marginBonus));
+  const confidence = Math.min(1, Math.max(0, rawConf * (0.65 + 0.35 * looStability)));
+
+  return {
+    estimatedPloidy: fullEval.estimatedPloidy,
+    isMitoticRecomb: fullEval.isMitoticRecomb,
+    expectedPloidy,
+    totalInformativeSNPs: useObs.length,
+    lohCount,
+    swapCount,
+    usedCoords,
+    candidateCoords,
+    confidence,
+    looStability,
+    outlierCoords,
+    snpDetails,
+    candidateScores: fullEval.candidateScores,
+  };
+}
+
+export function estimatePloidyForRead(
+  rd: AlignedRead,
+  t5 = 40,
+  t3 = 30,
+  mmin = 0.15,
+  expectedPloidy?: number,
+  cleanMask?: Uint8Array,
+  controlReads?: AlignedRead[],
+  controlMasks?: Record<string, Uint8Array>
+): number | null {
+  return diagnosePloidyForRead(rd, {
+    t5,
+    t3,
+    mmin,
+    expectedPloidy,
+    cleanMask,
+    controlReads,
+    controlMasks,
+  }).estimatedPloidy;
 }
 
 /**
@@ -674,7 +1347,7 @@ export function callVariants(
         for (let i = rd.alnStart; i <= rd.alnEnd; i++) {
           const c = rd.coord[i];
           if (c === NO_COORD) continue;
-          if (Number.isFinite(prev) && c - prev > 2) gaps.push({ start: prev + 1, len: c - prev - 1 });
+          if (Number.isFinite(prev) && c - prev >= 2) gaps.push({ start: prev + 1, len: c - prev - 1 });
           prev = c;
         }
         return gaps;
@@ -970,11 +1643,13 @@ export function callVariants(
   const minorMatrix: Record<string, string[]> = {};
   const insMatrix: Record<string, Uint8Array> = {};
 
+  const keepMask: Record<string, Uint8Array> = {};
   activeSamples.forEach((s, r) => {
     baseMatrix[s.id] = B[r];
     ratioMatrix[s.id] = M[r];
     minorMatrix[s.id] = MN[r];
     insMatrix[s.id] = INS[r];
+    keepMask[s.id] = Uint8Array.from(B[r], (b) => (b !== '' ? 1 : 0));
   });
 
   return {
@@ -990,5 +1665,6 @@ export function callVariants(
     ratioMatrix,
     minorMatrix,
     insMatrix,
+    keepMask,
   };
 }

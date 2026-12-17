@@ -77,7 +77,7 @@ interface DisplaySettings {
   center: number;
   span: number;
   showLetters: boolean;
-  letterMode: 'off' | 'major' | 'mirror'; // Persisted in useDisplayStore across tab switches
+  letterMode: 'off' | 'major' | 'mirror'; // Default 'mirror' (Hetero), shared by Chromatogram & Site Panels
   targetBaseWidthPx: number;              // Default 18 px/bp for initial auto-span
   showVar: boolean;
   trackPx: number;
@@ -93,7 +93,7 @@ interface DisplaySettings {
   stFlank: number;
   stPx: number;
   stW: number;
-  stMax: number;
+  stMax: number;                          // Default 0 (display all variant sites)
   stLabelPt: number;
   stBasePt: number;
   stLwd: number;
@@ -122,7 +122,7 @@ interface AnalysisSettings {
 }
 ```
 
-### `VariantResult`, `VariantSite` & `IndelEvent`
+### `VariantResult`, `VariantSite`, `IndelEvent` & Ploidy Diagnostics
 ```typescript
 interface VariantResult {
   cmin: number;
@@ -137,6 +137,49 @@ interface VariantResult {
   ratioMatrix: Record<string, Float32Array>;
   minorMatrix: Record<string, string[]>;
   insMatrix: Record<string, Uint8Array>;
+  keepMask?: Record<string, Uint8Array>; // 1 = clean unmasked column, 0 = masked by trim/INDEL/tail
+}
+
+interface PloidyCandidateScore {
+  ploidy: number;
+  accuracy: number;
+  informativeSNPs: number;
+  likelihood: number;
+  isMitoticRecomb?: boolean;
+  exclusiveSupportCount?: number;
+  exclusiveSupportRatio?: number;
+  disqualifiedByNestedGate?: string;
+}
+
+interface PloidySnpDiagnostic {
+  coord: number;
+  mm: number;
+  directedFreq?: number; // Directed WT minor-allele signal fraction in [0, 1]
+  muCtl: number | null;
+  sigmaCtl: number;
+  weight: number;
+  residualZ: number;
+  looPloidy: number | null;
+  looMarginDelta: number;
+  isOutlier: boolean;
+  isLoh?: boolean;       // Heterozygous in CTRL -> homozygous in sample
+  isAlleleSwap?: boolean;// Major/minor allele dosage inversion vs CTRL (e.g. 1:2 -> 2:1)
+}
+
+interface PloidyDiagnosis {
+  estimatedPloidy: number | null;
+  isMitoticRecomb?: boolean;
+  expectedPloidy: number;
+  totalInformativeSNPs: number;
+  lohCount?: number;
+  swapCount?: number;
+  usedCoords: number[];
+  candidateCoords: number[];
+  confidence: number;
+  looStability: number;
+  outlierCoords: number[];
+  snpDetails: PloidySnpDiagnostic[];
+  candidateScores: PloidyCandidateScore[];
 }
 ```
 

@@ -236,6 +236,8 @@ export interface VariantResult {
   minorMatrix: Record<string, string[]>;
   /** sampleId -> boolean array indicating insertion right after coordinate */
   insMatrix: Record<string, Uint8Array>;
+  /** sampleId -> clean mask across [cmin..cmax] (1 = clean, 0 = masked by trim/INDEL/tail) */
+  keepMask?: Record<string, Uint8Array>;
 }
 
 export type SourceMode = 'none' | 'local' | 'database';
@@ -255,5 +257,6 @@ export interface FlatDatabaseDataset {
   refFileName: string | null;
   getAb1Files: () => Promise<File[]>;
   getRefFile: () => Promise<File | null>;
+  getRefFiles?: () => Promise<File[]>;
   getDirHandle?: () => FileSystemDirectoryHandle | null;
 }

@@ -54,7 +54,7 @@ export const useDisplayStore = create<DisplayState>((set) => ({
 
   // Chromatogram defaults (matching R defaults)
   showLetters: true,
-  letterMode: 'major',
+  letterMode: 'mirror',
   targetBaseWidthPx: 18,
   showVar: true,
   trackPx: 55,
@@ -72,7 +72,7 @@ export const useDisplayStore = create<DisplayState>((set) => ({
   stFlank: 1,
   stPx: 55,
   stW: 65,
-  stMax: 12,
+  stMax: 0,
   stLabelPt: 10,
   stBasePt: 10,
   stLwd: 1.5,

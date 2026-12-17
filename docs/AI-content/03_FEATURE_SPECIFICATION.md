@@ -4,9 +4,10 @@
 - **Step 1 — Source Selection & Project Naming**:
   - Choose between **Local Files Mode** and **Database Mode**, and toggle **Replace Current Session** vs **Append to Current Session**.
   - Provides an editable **Project Name** input with a **Use Current Time** reset button, defaulting to `formatDefaultProjectName()` (`src/utils/projectName.ts`, local format `YYYY-MM-DD HH:mm:ss`) so new projects never collide when reopening bookmarks.
-- **Step 2 — Data Selection & Drag-and-Drop Staging**:
+- **Step 2 — Data Selection, Drag-and-Drop Staging & Explicit CTRL Selection**:
   - Supports dragging and dropping `.ab1`/`.abi`/`.scf` trace files, entire directories, and multiple `.fa`/`.fasta`/`.fna` reference files directly onto the dropzone.
   - Displays an interactive **Staged files** list with drag-and-drop row reordering, per-file removal, and 3-tier SHA-256 deduplication (`src/utils/fileDeduplicator.ts`).
+  - In **Database Mode**, selecting a dataset previews its `.ab1` files with per-sample `CTRL` checkboxes (no sample is implicitly defaulted to `CTRL`), requiring at least one `CTRL` sample when $\ge 2$ files are present and merging all region FASTA files via `getRefFiles()` / `mergeFastaFiles()`.
 - **Step 3 — Ploidy Configuration**:
   - Requires explicit sample ploidy selection (`2x` Diploid, `3x` Triploid, `4x` Tetraploid, `6x` Hexaploid, or custom integer) prior to running variant calling.
 - **Step 4 — Review & Confirm**:
@@ -14,11 +15,11 @@
 
 ## 2. Trace File Ingestion & Deduplication
 - **ABIF Parser (`src/core/abifParser.ts`)**:
-  - Reads binary directory entries (`DATA_9`..`DATA_12`), dye order (`FWO__1`, defaulting to `G,A,T,C`), base calls (`PBAS_1`/`PBAS_2`), peak locations (`PLOC_1`/`PLOC_2`), and Phred qualities (`PCON_1`/`PCON_2`).
-  - Enforces monotonically non-decreasing `peakPos` (`runningMax + (i + 1) * 1e-6`).
+  - Validates directory and tag byte boundaries against `buffer.byteLength`, reads binary directory entries (`DATA_9`..`DATA_12`), dye order (`FWO__1`, defaulting to `G,A,T,C`), base calls (`PBAS_1`/`PBAS_2`), unsigned 16-bit peak locations (`PLOC_1`/`PLOC_2` via `getUint16`), and Phred qualities (`PCON_1`/`PCON_2`).
+  - Enforces monotonically non-decreasing `peakPos` via shared `monotonizePeakPos(rawPk, n)` (`runningMax + (i + 1) * 1e-6`).
   - `computeOwnPeakSignal()` locates true local maxima (`tr[t] >= tr[t-1] && tr[t] >= tr[t+1]`) within $\pm 0.5 \times \text{medianStep}$ of each peak; channels lacking a local maximum default to `0` (`peakSignalConfig.noMaxFallback = 'zero'`) to avoid shoulder-peak false positives.
 - **SCF Parser (`src/core/scfParser.ts`)**:
-  - Supports Staden SCF v2 (interleaved absolute samples) and v3 (planar 1- or 2-byte samples decoded via two passes of first-order delta-delta integration).
+  - Validates `samplesOff >= 128 && basesOff >= 128`, supports Staden SCF v2 (interleaved absolute samples) and v3 (planar 1- or 2-byte samples decoded via two passes of first-order delta-delta integration), and shares `monotonizePeakPos`.
 - **3-Tier File Deduplication (`src/utils/fileDeduplicator.ts`)**:
   1. Exact `relativePath` match -> skip.
   2. Same filename + same byte size -> confirm via full-file `SHA-256` (`crypto.subtle.digest`, with deterministic 64-bit FNV-1a fallback in non-secure HTTP contexts).
@@ -34,29 +35,32 @@
   - Selects the highest-scoring read (`validBases * s1med`) as the initial anchor and iteratively aligns remaining reads, extending the consensus array left/right and rebasing coordinates so the leftmost column starts at `1`.
 
 ## 4. Variant Calling & Ploidy Estimation (`src/core/variantCaller.ts`)
-- **Ploidy Estimation (`estimatePloidyForRead`)**:
-  - Filters high-confidence isolated secondary peaks (`s1 >= 0.3 * medS1`, neighbors `< 0.12`, minor ratio $\ge 0.15$) and scores fit against expected allele fractions $j/n$ for $n \in \{2..6\}$ within $\pm 0.07$ tolerance.
+- **Ploidy Estimation & Diagnostics (`diagnosePloidyForRead` / `estimatePloidyForRead`)**:
+  - **INDEL-Masked Isolated SNPs**: Filters clean unmasked positions (`keepMask === 1`, `s1 >= 0.3 * medS1`, flanking neighbors `< 0.12`) for both samples and WT controls.
+  - **Multi-Control Calibration & LOH Preservation**: Establishes per-SNP empirical WT reference distributions ($\mu_{\text{ctl}}$ median, $\sigma_c = \max(0.025, 1.4826 \times \text{MAD})$, excluding unstable sites with $\text{MAD} > 0.06$) and retains **Loss of Heterozygosity (`LOH`: Het in CTRL $\to$ Hom in sample)** sites as direct evidence for copy-loss ($M < N$) or mitotic recombination.
+  - **Directed Dye-Odds & Mitotic Recombination (`MR`) Model**: Projects expected directed minor-allele signal fractions $f(d', M) = \frac{d'(N - d_0)\mu_{\text{ctl}}}{(M - d')d_0(1 - \mu_{\text{ctl}}) + d'(N - d_0)\mu_{\text{ctl}}} \in [0, 1]$ across copy-loss, copy-gain, and copy-neutral **Mitotic Recombination** ($d' \in \{d_0 - 1, d_0, d_0 + 1\}$, capturing copy-neutral LOH and `1:2 → 2:1` major/minor allele swaps under dye bias).
+  - **Nested-Ploidy Gate, BIC Penalty & LOO Stability**: Requires $\ge 2$ independent SNPs and $\ge 25\%$ weighted support on exclusive ratios for nested ploidies (`2x ⊂ 4x`, `2x/3x ⊂ 6x`), applies BIC complexity penalties, enforces `MIN_ACCURACY = 0.60` and Stage-3 margin discrimination, and computes exact **Leave-One-Out (Jackknife)** stability (`looStability`) and studentized residual outlier flags (`outlierCoords`).
 - **5-Stage Variant Pipeline (`callVariants`)**:
   1. **End & Intensity Trimming**: Applies strand-aware `trim5`/`trim3`, restricts to `[alnStart, alnEnd]`, filters peaks `< minFrac * s1med`, and filters low-Phred insertions (`minInsQual = 20`, raised to `30` inside homopolymers).
   2. **Unstable Start/End Masking**: Requires 10-bp sliding windows with $\ge 80\%$ major-base agreement and clean low-noise runs (`cleanRuns`).
-  3. **Partial Indel Detection (`detectPartialIndels`)**: Scans 24-bp windows across shifts $k \in [-10, 10] \setminus \{0\}$ to detect secondary frameshifted traces (`bestPf >= 0.8`, `bestPf - secondPf >= 0.3`), normalizes bidirectional events (`normalizeEvents`), and masks downstream scrambled bases.
+  3. **Partial Indel Detection (`detectPartialIndels`)**: Scans 24-bp windows across shifts $k \in [-10, 10] \setminus \{0\}$ to detect secondary frameshifted traces (`bestPf >= 0.8`, `bestPf - secondPf >= 0.3`), normalizes bidirectional events (`normalizeEvents`, including 1-bp deletions `c - prev >= 2`), and masks downstream scrambled bases.
   4. **Noisy Tail Masking**: Trims broad overlapping secondary peaks at read 3' ends.
-  5. **Allele Ratio & Site Classification**: Computes `ALT / (REF + ALT) * 100` using control samples (`ctl`) to pick the primary non-REF channel. Classifies sites as `SNP`, `DEL` (merging consecutive `-` into `del Nbp`), `INS`, or `MIX`, and merges putative partial indels within `12 bp`.
+  5. **Allele Ratio, Site Classification & `keepMask` Export**: Computes `ALT / (REF + ALT) * 100` using control samples (`ctl`) to pick the primary non-REF channel, classifies sites as `SNP`, `DEL`, `INS`, or `MIX`, and outputs per-sample `keepMask` arrays.
 
 ## 5. Visualization & Export Tools
 - **Overview Bar (`OverviewBar.tsx`)**:
   - Renders multi-color vertical variant type ticks (`SNP`, `DEL`, `INS`, `MIX`) in the top lane.
   - Renders directional pentagonal read coverage bars (flat tail, pointed `3'` arrowhead tip) with high-contrast **CTRL** sky-blue (`#38BDF8`) vs **non-CTRL** yellow (`#FDE047`) fills.
   - Highlights every CTRL-divergent locus or frameshift interval inside non-CTRL read bars with a single uniform high-contrast deep-red (`#DC2626`) marker.
-- **Chromatogram View (`ChromatogramCanvas.tsx`)**:
-  - Renders variant highlights, non-overlapping INDEL tags (`hdrH = 96`), coordinate axis, Reference/Consensus row, `Found` primer hit lane, frameshift region shading, 4-color trace curves, clean deletion gap connectors (`±0.62 bp`), and base letters (italicized for insertions).
-  - **Persistent 3-Mode Base Letters & Uniform Trace Height**: Toolbar dropdown (`Off`, `Major allele`, `Hetero REF/ALT`) persists via `useDisplayStore.letterMode` across tab switches; `letterSpace` and `traceH` remain identical between `Major allele` and `Hetero REF/ALT` so peak heights never shrink when viewing heterozygous minor alleles.
-  - **Auto-Resolution**: Initializes `span` from container width using `targetBaseWidthPx = 18` px/bp (adjustable via `Base width (px/bp)` in Display Settings).
+- **Chromatogram, Site Panels & Heatmap Views (`ChromatogramCanvas.tsx`, `SitePanelsView.tsx`, `HeatmapView.tsx`)**:
+  - `ChromatogramCanvas` renders variant highlights, non-overlapping INDEL tags (`hdrH = 96`), coordinate axis, Reference/Consensus row, `Found` primer hit lane, frameshift region shading, 4-color trace curves, clean deletion gap connectors (`±0.62 bp`), and base letters (italicized for insertions).
+  - **Shared Base Letters (`Hetero` Default)**: `ChromatogramCanvas` and `SitePanelsView` share `useDisplayStore.letterMode` (defaulting to `'mirror'` / `Hetero REF/ALT`) with uniform trace height across modes.
+  - **Shared Variant Filter, Count Badges & Sticky Site Labels**: `SitePanelsView` and `HeatmapView` share `useDisplayStore.hmFilter`, display a top-row `Display variants: X / Y` badge, and `SitePanelsView` defaults to showing all variant sites (`stMax = 0`) with a `position: sticky; left: 0` sample label canvas for horizontal scrolling (while keeping full single-canvas vector/raster export unchanged).
+  - **Auto-Resolution**: Initializes `span` from container width using `targetBaseWidthPx = 18` px/bp.
   - Screen-only red triangle overlay marks `center` position (`layout.hdrH - 29`); hover tooltip displays sample name, coordinate, called base, Phred Q, and raw/percentage `A/C/G/T` intensities.
-- **Samples, Variants & Setting Tabs (`SamplesTabView.tsx`, `VariantsTabView.tsx`, `SettingTabView.tsx`)**:
-  - `SamplesTabView.tsx` retains **Data Source Management** at top, followed by left-aligned auto-applying `Order` selector (`Custom (Manual)` default, `Order by similarity`, `Sort A→Z`, `Reverse order` — no extra `Apply` button) and `Rename` tools (`Trim prefix/suffix`, `Find & Replace` with Regex, `Reset`), plus drag-and-drop sample table (`⠿ #` → `Show` → `Ctrl` → `File` → `Ploidy` → `Est.` → `Strand` → `Display name` → `Note`).
-  - `VariantsTabView.tsx` provides an interactive locus jump table with **Export Variants CSV**, **Export Base calls CSV**, and **Export VCF**.
-  - `SettingTabView.tsx` manages global bioinformatics analysis parameters (redundant Section 4 visualization settings removed).
+- **Samples & Setting Tabs (`SamplesTabView.tsx`, `SettingTabView.tsx`)**:
+  - `SamplesTabView.tsx` includes a warning banner when no `CTRL` sample is checked, **Data Source Management**, auto-applying `Order` selector, `Rename` tools, and `Ploidy` actions (**`Ploidy Statistics`** cohort-wide summary + per-site LOO/LOH/Swap/Outlier review modal with manual SNP toggling & chromatogram jump links, and **`Apply Est. to All`**).
+  - `SettingTabView.tsx` manages global bioinformatics analysis parameters.
 - **Primer / Sequence Search (`analysisStore.searchPrimers`) & VCF v4.2 Export (`localDbAndVcf.ts`)**:
   - Primer search supports `N` wildcards, mismatch tolerance, and forward/both-strand scanning.
   - Left-aligned VCF v4.2 export (`bcftools norm` convention) outputs polyploid genotypes (`GT:AF`) with dosage overflow correction.

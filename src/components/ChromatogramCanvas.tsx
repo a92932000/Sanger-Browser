@@ -12,24 +12,7 @@ import {
   exportFigureWithRenderer,
   ToolbarPopover,
 } from './ToolbarPopover';
-
-const VAR_DARK: Record<VariantType, string> = {
-  SNP: '#C99A00',
-  DEL: '#C2185B',
-  INS: '#7E4BB5',
-  MIX: '#E07000',
-};
-
-const ANNOT_PAL = [
-  '#2B7BBA',
-  '#D9822B',
-  '#3C9D5A',
-  '#A4469A',
-  '#C0392B',
-  '#16A085',
-  '#7F8C8D',
-  '#B7950B',
-];
+import { ANNOT_PAL, VAR_DARK } from '../utils/canvasLayout';
 
 function hexToRgba(hex: string, alpha: number): string {
   const h = hex.replace('#', '');
@@ -193,7 +176,7 @@ export const ChromatogramCanvas: React.FC = () => {
     const estPlotW = Math.max(260, containerWidth - 170);
     const idealSpan = Math.max(11, Math.min(1000, Math.round(estPlotW / Math.max(4, targetBaseWidthPx))));
     setViewport(center, idealSpan);
-  }, [alignment, variantResult, analysisSettings, containerWidth, targetBaseWidthPx]);
+  }, [alignment, variantResult, containerWidth, targetBaseWidthPx]);
 
   const active = samples.filter((s) => s.use && alignment?.reads[s.id]?.ok);
   const hasFoundLane = showAnnot && primerHits.length > 0;
@@ -823,20 +806,7 @@ export const ChromatogramCanvas: React.FC = () => {
 
   return (
     <div ref={wrapperRef} style={{ width: '100%' }}>
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: 12,
-          alignItems: 'center',
-          marginTop: 8,
-          marginBottom: 10,
-          padding: '6px 10px',
-          background: '#F8FAFC',
-          border: '1px solid #E2E8F0',
-          borderRadius: 6,
-        }}
-      >
+      <div className="view-toolbar">
         <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <span>Base letters</span>
           <select

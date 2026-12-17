@@ -57,6 +57,77 @@ function ensureSessionCache(sessionId: string, fallbackCores?: Record<string, Ab
   }
 }
 
+function runAlignAndCall(
+  sessionId: string,
+  requestId: number,
+  stage: string,
+  fastaText: string | null | undefined,
+  samplesMeta: any[],
+  settings: any,
+  newCores: Record<string, Ab1Core>,
+  isDeltaCores: boolean,
+  errors: string[]
+) {
+  const refParsed = fastaText ? parseFastaReference(fastaText) : null;
+  const alignment = alignAllReads(cachedCores, refParsed, (done, total) => {
+    self.postMessage({ type: 'PROGRESS', sessionId, requestId, stage, done, total });
+  });
+  cachedAlignment = alignment;
+
+  const expectedPloidy = samplesMeta[0]?.ploidy;
+  const controlReads = samplesMeta
+    .filter((s) => s.ctl)
+    .map((s) => alignment.reads[s.id])
+    .filter((rd) => rd && rd.ok);
+
+  const variantResult = callVariants(alignment, samplesMeta, settings);
+  const readMasks: Record<string, Uint8Array> = {};
+  for (const [id, rd] of Object.entries(alignment.reads)) {
+    const colMask = variantResult.keepMask?.[id];
+    if (colMask && rd.ok) {
+      const rm = new Uint8Array(rd.p1.length);
+      for (let i = 0; i < rd.coord.length; i++) {
+        const c = rd.coord[i];
+        if (c >= variantResult.cmin && c <= variantResult.cmax) {
+          rm[i] = colMask[c - variantResult.cmin];
+        }
+      }
+      readMasks[id] = rm;
+    }
+  }
+
+  const ploidyEstimates: Record<string, number | null> = {};
+  for (const [id, rd] of Object.entries(alignment.reads)) {
+    ploidyEstimates[id] = estimatePloidyForRead(
+      rd,
+      settings.trim5,
+      settings.trim3,
+      0.15,
+      expectedPloidy,
+      readMasks[id],
+      controlReads,
+      readMasks
+    );
+  }
+
+  const hydratedSamples = samplesMeta.map((s) => ({
+    ...s,
+    ploidyEst: ploidyEstimates[s.id] ?? s.ploidyEst,
+  }));
+
+  self.postMessage({
+    type: 'COMPLETE',
+    sessionId,
+    requestId,
+    newCores,
+    isDeltaCores,
+    alignment,
+    ploidyEstimates,
+    variantResult,
+    errors,
+  });
+}
+
 self.onmessage = (e: MessageEvent<WorkerRequest>) => {
   const msg = e.data;
   const { sessionId, requestId } = msg;
@@ -84,41 +155,17 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
         });
       });
 
-      const refParsed = msg.fastaText ? parseFastaReference(msg.fastaText) : null;
-      const alignment = alignAllReads(cachedCores, refParsed, (done, total) => {
-        self.postMessage({
-          type: 'PROGRESS',
-          sessionId,
-          requestId,
-          stage: 'Aligning reads...',
-          done,
-          total,
-        });
-      });
-      cachedAlignment = alignment;
-
-      const ploidyEstimates: Record<string, number | null> = {};
-      for (const [id, rd] of Object.entries(alignment.reads)) {
-        ploidyEstimates[id] = estimatePloidyForRead(rd, msg.settings.trim5, msg.settings.trim3);
-      }
-
-      const hydratedSamples = msg.samplesMeta.map((s) => ({
-        ...s,
-        ploidyEst: ploidyEstimates[s.id] ?? s.ploidyEst,
-      }));
-      const variantResult = callVariants(alignment, hydratedSamples, msg.settings);
-
-      self.postMessage({
-        type: 'COMPLETE',
+      runAlignAndCall(
         sessionId,
         requestId,
-        newCores: cachedCores,
-        isDeltaCores: false,
-        alignment,
-        ploidyEstimates,
-        variantResult,
-        errors,
-      });
+        'Aligning reads...',
+        msg.fastaText,
+        msg.samplesMeta,
+        msg.settings,
+        cachedCores,
+        false,
+        errors
+      );
     } else if (msg.type === 'APPEND_AND_ALIGN') {
       ensureSessionCache(sessionId, msg.fallbackCores);
       const addedCores: Record<string, Ab1Core> = {};
@@ -142,41 +189,17 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
         });
       });
 
-      const refParsed = msg.fastaText ? parseFastaReference(msg.fastaText) : null;
-      const alignment = alignAllReads(cachedCores, refParsed, (done, total) => {
-        self.postMessage({
-          type: 'PROGRESS',
-          sessionId,
-          requestId,
-          stage: 'Aligning combined reads...',
-          done,
-          total,
-        });
-      });
-      cachedAlignment = alignment;
-
-      const ploidyEstimates: Record<string, number | null> = {};
-      for (const [id, rd] of Object.entries(alignment.reads)) {
-        ploidyEstimates[id] = estimatePloidyForRead(rd, msg.settings.trim5, msg.settings.trim3);
-      }
-
-      const hydratedSamples = msg.samplesMeta.map((s) => ({
-        ...s,
-        ploidyEst: ploidyEstimates[s.id] ?? s.ploidyEst,
-      }));
-      const variantResult = callVariants(alignment, hydratedSamples, msg.settings);
-
-      self.postMessage({
-        type: 'COMPLETE',
+      runAlignAndCall(
         sessionId,
         requestId,
-        newCores: addedCores,
-        isDeltaCores: true,
-        alignment,
-        ploidyEstimates,
-        variantResult,
-        errors,
-      });
+        'Aligning combined reads...',
+        msg.fastaText,
+        msg.samplesMeta,
+        msg.settings,
+        addedCores,
+        true,
+        errors
+      );
     } else if (msg.type === 'REALIGN_ONLY') {
       ensureSessionCache(sessionId, msg.fallbackCores);
 
@@ -189,41 +212,17 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
         }
       }
 
-      const refParsed = msg.fastaText ? parseFastaReference(msg.fastaText) : null;
-      const alignment = alignAllReads(cachedCores, refParsed, (done, total) => {
-        self.postMessage({
-          type: 'PROGRESS',
-          sessionId,
-          requestId,
-          stage: 'Re-aligning sequences...',
-          done,
-          total,
-        });
-      });
-      cachedAlignment = alignment;
-
-      const ploidyEstimates: Record<string, number | null> = {};
-      for (const [id, rd] of Object.entries(alignment.reads)) {
-        ploidyEstimates[id] = estimatePloidyForRead(rd, msg.settings.trim5, msg.settings.trim3);
-      }
-
-      const hydratedSamples = msg.samplesMeta.map((s) => ({
-        ...s,
-        ploidyEst: ploidyEstimates[s.id] ?? s.ploidyEst,
-      }));
-      const variantResult = callVariants(alignment, hydratedSamples, msg.settings);
-
-      self.postMessage({
-        type: 'COMPLETE',
+      runAlignAndCall(
         sessionId,
         requestId,
-        newCores: {},
-        isDeltaCores: true,
-        alignment,
-        ploidyEstimates,
-        variantResult,
-        errors: [],
-      });
+        'Re-aligning sequences...',
+        msg.fastaText,
+        msg.samplesMeta,
+        msg.settings,
+        {},
+        true,
+        []
+      );
     } else if (msg.type === 'CALL_VARIANTS') {
       const targetAlign =
         cachedSessionId === sessionId && cachedAlignment

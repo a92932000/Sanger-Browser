@@ -25,6 +25,7 @@ import { deduplicateIncomingFiles, IncomingAb1Candidate } from './utils/fileDedu
 import {
   scanAdaptiveDirectoryHandleToDb,
   flattenLocalDbTree,
+  mergeFastaFiles,
   saveSavedDbHandle,
 } from './utils/localDbAndVcf';
 import {
@@ -162,8 +163,8 @@ export const App: React.FC = () => {
         samples: toPersistedSamples(samples, sampleHandlesRef.current),
         dbRootHandle: dbRootHandleRef.current,
         localDirHandle: localDirHandleRef.current,
-      }).then(() => {
-        setLastSavedAt(Date.now());
+      }).then((ok) => {
+        if (ok) setLastSavedAt(Date.now());
       });
     }, 400);
     return () => window.clearTimeout(timer);
@@ -397,7 +398,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [variantResult, center]);
+  }, [variantResult]);
 
   useEffect(() => {
     const w = new Worker(new URL('./workers/bio.worker.ts', import.meta.url), {
@@ -459,7 +460,7 @@ export const App: React.FC = () => {
               name: rawName,
               use: true,
               sel: false,
-              ctl: idx === 0 && ids.length > 1,
+              ctl: false,
               ploidy: p,
               ploidyEst: estMap[id] ?? null,
             };
@@ -492,6 +493,7 @@ export const App: React.FC = () => {
       } else if (msg.type === 'VARIANTS_COMPLETE') {
         setVariantResultOnly(msg.variantResult);
       } else if (msg.type === 'ERROR') {
+        pendingSamplesMetaRef.current = null;
         setProcessing(false, '');
         showToast(`Analysis error: ${msg.message}`, 'error', 6000);
       }
@@ -572,7 +574,7 @@ export const App: React.FC = () => {
               name: item.displayName,
               use: true,
               sel: false,
-              ctl: options?.ctlFlags ? Boolean(options.ctlFlags[idx]) : (baseSamples.length === 0 && dedup.accepted.length > 1),
+              ctl: options?.ctlFlags ? Boolean(options.ctlFlags[idx]) : false,
               ploidy: defaultPloidy,
               ploidyEst: null,
               relativePath: item.relativePath || undefined,
@@ -902,11 +904,12 @@ export const App: React.FC = () => {
     setSourceMode('database', `${ds.regionName} / ${ds.datasetName}`);
     setActiveDatasetId(ds.id, `${ds.regionName} / ${ds.datasetName}`);
 
-    const [ab1Files, refFile] = await Promise.all([ds.getAb1Files(), ds.getRefFile()]);
-    let overrideRef: { text: string; name: string } | null = null;
-    if (refFile) {
-      overrideRef = { text: await refFile.text(), name: refFile.name };
-    }
+    const [ab1Files, refFiles] = await Promise.all([
+      ds.getAb1Files(),
+      ds.getRefFiles ? ds.getRefFiles() : ds.getRefFile().then((f) => (f ? [f] : [])),
+    ]);
+    const mergedRef = await mergeFastaFiles(refFiles);
+    const overrideRef = mergedRef ? { text: mergedRef.rawText, name: mergedRef.fileName } : null;
     await dispatchAb1FilesToStore(ab1Files, overrideRef, { append: false });
   };
 
@@ -1630,10 +1633,9 @@ export const App: React.FC = () => {
         setWorkspaceView('analysis');
         setActiveTab('chromatogram');
 
-        const preferredRef =
-          fastaFiles.find((f) => /^reference\.(fa|fasta)$/i.test(f.name)) || fastaFiles[0] || null;
-        const overrideRef = preferredRef
-          ? { text: await preferredRef.text(), name: preferredRef.name }
+        const mergedRef = await mergeFastaFiles(fastaFiles);
+        const overrideRef = mergedRef
+          ? { text: mergedRef.rawText, name: mergedRef.fileName }
           : null;
         await dispatchAb1FilesToStore(ab1Files, overrideRef, {
           append: false,
