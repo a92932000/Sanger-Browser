@@ -209,7 +209,8 @@ export const HeatmapView: React.FC = () => {
     });
 
     const coordToBaseIdx = new Map<string, Map<number, number>>();
-    if (mxType !== 'maf' && letterMode === 'mirror') {
+    const isHetLetterMode = letterMode === 'mirror' || letterMode === 'ref_alt';
+    if (mxType !== 'maf' && isHetLetterMode) {
       active.forEach((s) => {
         const rd = alignment.reads[s.id];
         const map = new Map<number, number>();
@@ -270,7 +271,7 @@ export const HeatmapView: React.FC = () => {
 
           let majorB = rawGt;
           let minorB: string | null = null;
-          if (letterMode === 'mirror' && rawGt && rawGt !== '-' && rawGt !== 'N') {
+          if (isHetLetterMode && rawGt && rawGt !== '-' && rawGt !== 'N') {
             const rd = alignment.reads[sample.id];
             const bIdx = coordToBaseIdx.get(sample.id)?.get(pos);
             if (rd && rd.ok && bIdx !== undefined) {
@@ -279,7 +280,8 @@ export const HeatmapView: React.FC = () => {
                 bIdx,
                 sample.ploidy || ploidy,
                 analysisSettings,
-                'mirror'
+                letterMode,
+                refBase || null
               );
               if (
                 pair.minorBase &&

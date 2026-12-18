@@ -1,6 +1,6 @@
 import { AlignedRead, AnalysisSettings, BASE_COL, isMapped } from '../types/sanger';
 
-export type BaseLetterMode = 'off' | 'major' | 'mirror';
+export type BaseLetterMode = 'major' | 'mirror' | 'ref_alt' | 'off';
 
 const BASES: ('A' | 'C' | 'G' | 'T')[] = ['A', 'C', 'G', 'T'];
 
@@ -13,38 +13,42 @@ export function resolveBaseCallPair(
   bIdx: number,
   ploidy: number,
   settings: AnalysisSettings | undefined,
-  letterMode: BaseLetterMode
+  letterMode: BaseLetterMode,
+  refOrConsBase?: string | null
 ): { majorBase: string; minorBase: string | null; isIns: boolean } {
-  const majorBase = rd.p1[bIdx] || 'N';
+  const p1Base = rd.p1[bIdx] || 'N';
   const isIns = !isMapped(rd.coord[bIdx]);
 
-  if (
-    letterMode !== 'mirror' ||
-    isIns ||
-    majorBase === 'N' ||
-    majorBase === '-' ||
-    !rd.sig
-  ) {
-    return { majorBase, minorBase: null, isIns };
+  if (isIns || p1Base === 'N' || p1Base === '-' || !rd.sig) {
+    return { majorBase: p1Base, minorBase: null, isIns };
   }
 
-  const sMajor = Number((rd.sig as any)[majorBase]?.[bIdx] ?? 0);
-  if (!(sMajor > 0)) {
-    return { majorBase, minorBase: null, isIns };
-  }
-
-  let bestOtherBase: string | null = null;
-  let bestOtherSig = 0;
+  // Rank A/C/G/T by actual own-peak signal intensity in rd.sig so Major/Minor always
+  // reflects the true strongest and second-strongest peaks (even if ABIF PBAS called the minor peak).
+  let topBase: string | null = null;
+  let topSig = 0;
+  let secondBase: string | null = null;
+  let secondSig = 0;
   for (const b of BASES) {
-    if (b === majorBase) continue;
     const val = Number(rd.sig[b]?.[bIdx] ?? 0);
-    if (val > bestOtherSig) {
-      bestOtherSig = val;
-      bestOtherBase = b;
+    if (val > topSig) {
+      secondSig = topSig;
+      secondBase = topBase;
+      topSig = val;
+      topBase = b;
+    } else if (val > secondSig) {
+      secondSig = val;
+      secondBase = b;
     }
   }
 
-  if (!bestOtherBase || bestOtherSig <= 0) {
+  const majorBase = topBase && topSig > 0 ? topBase : p1Base;
+
+  if (letterMode !== 'mirror' && letterMode !== 'ref_alt') {
+    return { majorBase, minorBase: null, isIns };
+  }
+
+  if (!secondBase || secondSig <= 0 || topSig <= 0) {
     return { majorBase, minorBase: null, isIns };
   }
 
@@ -53,9 +57,28 @@ export function resolveBaseCallPair(
       ? settings.mafCut
       : Math.max(0.1, 0.5 / Math.max(2, ploidy || 2));
 
-  const minorFrac = bestOtherSig / (sMajor + bestOtherSig);
+  const minorFrac = secondSig / (topSig + secondSig);
   if (minorFrac >= mafCutFrac) {
-    return { majorBase, minorBase: bestOtherBase, isIns };
+    if (
+      letterMode === 'ref_alt' &&
+      refOrConsBase &&
+      (refOrConsBase === 'A' || refOrConsBase === 'C' || refOrConsBase === 'G' || refOrConsBase === 'T')
+    ) {
+      let altBase: string | null = null;
+      let altSig = -1;
+      for (const b of BASES) {
+        if (b === refOrConsBase) continue;
+        const val = Number(rd.sig[b]?.[bIdx] ?? 0);
+        if (val > altSig) {
+          altSig = val;
+          altBase = b;
+        }
+      }
+      if (altBase && altSig > 0) {
+        return { majorBase: refOrConsBase, minorBase: altBase, isIns };
+      }
+    }
+    return { majorBase, minorBase: secondBase, isIns };
   }
 
   return { majorBase, minorBase: null, isIns };

@@ -30,7 +30,7 @@ export type ActiveTab =
 export type WorkspaceView = 'home' | 'analysis';
 
 interface DisplayState extends DisplaySettings {
-  setLetterMode: (mode: 'off' | 'major' | 'mirror') => void;
+  setLetterMode: (mode: BaseLetterMode) => void;
   workspaceView: WorkspaceView;
   workspacePanelOpen: boolean;
   activeTab: ActiveTab;

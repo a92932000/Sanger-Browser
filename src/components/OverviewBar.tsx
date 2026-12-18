@@ -182,7 +182,7 @@ export const OverviewBar: React.FC = () => {
         if (majorBase && majorBase !== 'N') {
           if (majorBase === '-') return 'DEL';
           if (minorBase && minorBase !== majorBase && minorBase !== 'N' && minorBase !== '-') {
-            return [majorBase, minorBase].sort().join('/');
+            return `${majorBase}/${minorBase}`;
           }
           return majorBase;
         }
@@ -203,7 +203,7 @@ export const OverviewBar: React.FC = () => {
         mBase !== '-' &&
         mBase !== matBase
       ) {
-        return [matBase, mBase].sort().join('/');
+        return `${matBase}/${mBase}`;
       }
       return matBase;
     };

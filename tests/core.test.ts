@@ -7,6 +7,7 @@ import { callVariants } from '../src/core/variantCaller';
 import { NO_COORD } from '../src/types/sanger';
 import { generateVcfContent } from '../src/utils/localDbAndVcf';
 import { deduplicateIncomingFiles } from '../src/utils/fileDeduplicator';
+import { resolveBaseCallPair } from '../src/utils/baseCallDisplay';
 
 const S = (id: string) => ({ id, file: id, name: id, use: true, sel: false, ctl: false, ploidy: 2, ploidyEst: null } as any);
 const settings: any = { detectMixed: true, mafMode: 'auto', mafCut: 0.2, trim5: 40, trim3: 30, minFrac: 0.1, detectIndel: true };
@@ -425,5 +426,70 @@ describe('de novo SNV calling when CTRL is homozygous REF with background noise'
       `0/${idx1}`,
       `0/${idx2}`,
     ]);
+  });
+});
+
+describe('BaseLetterMode display resolution (Major, Major/Minor, REF/ALT, Off)', () => {
+  it('resolves Major, Major/Minor, and REF/ALT (or Cons/ALT) correctly when minor allele is stronger or weaker than REF', () => {
+    // At bIdx=0, p1='A' (strongest, sig=800) and minor='C' (sig=400), while REF/Cons='C'
+    const fakeRead: any = {
+      p1: ['A'],
+      coord: [100],
+      sig: {
+        A: new Float32Array([800]),
+        C: new Float32Array([400]),
+        G: new Float32Array([10]),
+        T: new Float32Array([5]),
+      },
+    };
+    expect(resolveBaseCallPair(fakeRead, 0, 2, settings, 'major', 'C')).toEqual({
+      majorBase: 'A',
+      minorBase: null,
+      isIns: false,
+    });
+    expect(resolveBaseCallPair(fakeRead, 0, 2, settings, 'mirror', 'C')).toEqual({
+      majorBase: 'A',
+      minorBase: 'C',
+      isIns: false,
+    });
+    // REF/ALT puts REF ('C') first and strongest non-REF ('A') second
+    expect(resolveBaseCallPair(fakeRead, 0, 2, settings, 'ref_alt', 'C')).toEqual({
+      majorBase: 'C',
+      minorBase: 'A',
+      isIns: false,
+    });
+    expect(resolveBaseCallPair(fakeRead, 0, 2, settings, 'off', 'C')).toEqual({
+      majorBase: 'A',
+      minorBase: null,
+      isIns: false,
+    });
+  });
+
+  it('uses actual peak signal intensity (rd.sig) rather than PBAS p1 when p1 calls the minor peak', () => {
+    const fakeRead: any = {
+      p1: ['A'],
+      coord: [144],
+      sig: {
+        A: new Float32Array([310]),
+        C: new Float32Array([10]),
+        G: new Float32Array([5]),
+        T: new Float32Array([690]),
+      },
+    };
+    expect(resolveBaseCallPair(fakeRead, 0, 3, settings, 'major', 'A')).toEqual({
+      majorBase: 'T',
+      minorBase: null,
+      isIns: false,
+    });
+    expect(resolveBaseCallPair(fakeRead, 0, 3, settings, 'mirror', 'A')).toEqual({
+      majorBase: 'T',
+      minorBase: 'A',
+      isIns: false,
+    });
+    expect(resolveBaseCallPair(fakeRead, 0, 3, settings, 'ref_alt', 'A')).toEqual({
+      majorBase: 'A',
+      minorBase: 'T',
+      isIns: false,
+    });
   });
 });

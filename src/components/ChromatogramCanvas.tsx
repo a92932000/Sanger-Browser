@@ -611,12 +611,17 @@ export const ChromatogramCanvas: React.FC = () => {
         for (let bIdx = 0; bIdx < warp.x.length; bIdx++) {
           const c = warp.x[bIdx];
           if (c >= lo - 0.5 && c <= hi + 0.5) {
+            const rawC = rd.coord[bIdx];
+            const colIdx = isMapped(rawC) ? rawC - variantResult.cmin : -1;
+            const refOrCons =
+              colIdx >= 0 && colIdx < variantResult.L ? variantResult.cons[colIdx] : null;
             const { majorBase, minorBase, isIns } = resolveBaseCallPair(
               rd,
               bIdx,
               sample.ploidy || 2,
               analysisSettings,
-              letterMode
+              letterMode,
+              refOrCons
             );
             drawBaseCallLabel(ctx, majorBase, minorBase, posToX(c), yTop, basePx, baseW, isIns);
           }
@@ -811,12 +816,13 @@ export const ChromatogramCanvas: React.FC = () => {
           <span>Base letters</span>
           <select
             value={letterMode}
-            onChange={(e) => setLetterMode(e.target.value as 'off' | 'major' | 'mirror')}
+            onChange={(e) => setLetterMode(e.target.value as 'major' | 'mirror' | 'ref_alt' | 'off')}
             style={{ padding: '3px 6px', borderRadius: 4, border: '1px solid #CBD5E1', fontSize: 12 }}
           >
+            <option value="major">Major</option>
+            <option value="mirror">Major/Minor</option>
+            <option value="ref_alt">{alignment.hasRef ? 'REF/ALT' : 'Cons/ALT'}</option>
             <option value="off">Off</option>
-            <option value="major">Major allele</option>
-            <option value="mirror">Hetero REF/ALT</option>
           </select>
         </label>
 

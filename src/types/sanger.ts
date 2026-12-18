@@ -128,7 +128,7 @@ export interface DisplaySettings {
 
   // Chromatogram settings
   showLetters: boolean;
-  letterMode: 'off' | 'major' | 'mirror';
+  letterMode: 'major' | 'mirror' | 'ref_alt' | 'off';
   targetBaseWidthPx: number;
   showVar: boolean;
   trackPx: number;
@@ -141,7 +141,7 @@ export interface DisplaySettings {
 
   // Site Panels settings
   stLetters: boolean;
-  stLetterMode: 'off' | 'major' | 'mirror';
+  stLetterMode: 'major' | 'mirror' | 'ref_alt' | 'off';
   stScale: 'cell' | 'site' | 'sample';
   stFlank: number;
   stPx: number;

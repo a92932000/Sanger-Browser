@@ -406,12 +406,17 @@ export const SitePanelsView: React.FC = () => {
           for (let bIdx = 0; bIdx < warp.x.length; bIdx++) {
             const c = warp.x[bIdx];
             if (c >= lo && c <= hi) {
+              const rawC = rd.coord[bIdx];
+              const colIdx = isMapped(rawC) ? rawC - variantResult.cmin : -1;
+              const refOrCons =
+                colIdx >= 0 && colIdx < variantResult.L ? variantResult.cons[colIdx] : null;
               const { majorBase, minorBase, isIns } = resolveBaseCallPair(
                 rd,
                 bIdx,
                 sampleObj.ploidy || 2,
                 analysisSettings,
-                letterMode
+                letterMode,
+                refOrCons
               );
               drawBaseCallLabel(
                 ctx,
@@ -563,8 +568,9 @@ export const SitePanelsView: React.FC = () => {
             onChange={(e) => setLetterMode(e.target.value as BaseLetterMode)}
             style={{ padding: '4px 6px' }}
           >
-            <option value="major">Major allele</option>
-            <option value="mirror">Hetero REF/ALT</option>
+            <option value="major">Major</option>
+            <option value="mirror">Major/Minor</option>
+            <option value="ref_alt">{alignment.hasRef ? 'REF/ALT' : 'Cons/ALT'}</option>
             <option value="off">Off</option>
           </select>
         </div>
